@@ -1,7 +1,9 @@
 from pathlib import Path
+import base64
+import hashlib
 
-src = Path("youtube-agent-mcp/app.py").read_text(encoding="utf-8")
-lines = src.splitlines()
-print("APP_SOURCE_LINES", len(lines), "APP_SOURCE_CHARS", len(src), flush=True)
-for i, line in enumerate(lines, 1):
-    print(f"SRC:{i:04d}:{line}", flush=True)
+data = Path("youtube-agent-mcp/app.py").read_bytes()
+encoded = base64.b64encode(data).decode("ascii")
+print("APP_SOURCE_BYTES", len(data), "APP_SOURCE_SHA256", hashlib.sha256(data).hexdigest(), flush=True)
+for i in range(0, len(encoded), 1400):
+    print(f"B64:{i//1400:03d}:{encoded[i:i+1400]}", flush=True)
