@@ -1,193 +1,830 @@
-import os, secrets
-from urllib.parse import urlencode, quote
+import os
+import sys
+import json
+import hmac
+import base64
+import hashlib
+import secrets
+import subprocess
+import tempfile
+import contextvars
+from pathlib import Path
+from contextlib import asynccontextmanager
+from urllib.parse import urlencode, quote, urlsplit, parse_qs
+
 import requests
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
-from pydantic import BaseModel
+from mcp.server.fastmcp import FastMCP
+
 import oauth_store
 
-app = FastAPI(title="YouTube Agent OAuth Backend", version="1.0.0")
-SCOPE = "openid email profile https://www.googleapis.com/auth/youtube.readonly"
-SESSION_AGE = 30 * 24 * 60 * 60
 
-def frontend_url():
-    return (os.getenv("FRONTEND_URL") or "https://mcpagent.web.app").strip().rstrip("/")
+VERSION = "2.0.0"
+ISSUER = (os.getenv("MCP_PUBLIC_BASE_URL") or "https://youtube-agent-mcp-oauth-staging.onrender.com").strip().rstrip("/")
+MCP_RESOURCE = (os.getenv("MCP_RESOURCE_URL") or (ISSUER + "/mcp")).strip()
+FRONTEND = (os.getenv("FRONTEND_URL") or "https://mcpagent.web.app").strip().rstrip("/")
+GOOGLE_SCOPE = "openid email profile https://www.googleapis.com/auth/youtube.readonly"
+MCP_SCOPES = {"openid", "email", "profile", "youtube.readonly"}
+SESSION_MAX_AGE = 30 * 24 * 60 * 60
+ACCESS_MAX_AGE = 60 * 60
+SKILLS_ROOT = Path(os.getenv("YOUTUBE_SKILLS_DIR") or "/opt/youtube-agent-skill")
+CURRENT_MCP_SESSION = contextvars.ContextVar("current_mcp_session", default=None)
 
-def serializer(salt):
+
+def sign(salt):
     secret = (os.getenv("APP_SECRET") or "").strip()
-    if not secret:
-        raise RuntimeError("APP_SECRET is not configured on the Render OAuth service.")
+    if len(secret) < 32:
+        raise RuntimeError("APP_SECRET must be set to a persistent secret of at least 32 characters.")
     return URLSafeTimedSerializer(secret, salt=salt)
 
-def client_id():
+
+def google_client_id():
     return (os.getenv("GOOGLE_CLIENT_ID") or os.getenv("GOOGLE_OAUTH_CLIENT_ID") or "").strip()
 
-def client_secret():
+
+def google_client_secret():
     return (os.getenv("GOOGLE_CLIENT_SECRET") or os.getenv("GOOGLE_OAUTH_CLIENT_SECRET") or "").strip()
 
-def redirect_uri():
+
+def google_redirect_uri():
     return (os.getenv("GOOGLE_REDIRECT_URI") or "").strip()
 
-from urllib.parse import urlsplit
-frontend = urlsplit(frontend_url())
-allowed = {frontend.scheme + "://" + frontend.netloc, "https://mcpagent.web.app", "https://mcpagent.firebaseapp.com"}
-app.add_middleware(CORSMiddleware, allow_origins=sorted(x for x in allowed if x != "://"), allow_methods=["GET", "POST", "OPTIONS"], allow_headers=["Authorization", "Content-Type"])
 
-@app.on_event("startup")
-def startup():
-    try:
-        oauth_store.ensure_schema()
-        app.state.db_ready = True
-    except Exception as exc:
-        app.state.db_ready = False
-        print("OAuth database initialization failed:", type(exc).__name__, str(exc)[:400])
-
-@app.get("/")
-def root():
-    return {"service": "youtube-agent-oauth", "login": "/oauth/youtube/login", "health": "/healthz"}
-
-@app.get("/healthz")
-def healthz():
-    return {"ok": True, "service": "youtube-agent-oauth", "database_ready": bool(getattr(app.state, "db_ready", False)), "oauth_ready": bool(client_id() and client_secret() and redirect_uri() and os.getenv("APP_SECRET"))}
-
-def begin_login():
-    if not client_id() or not client_secret() or not redirect_uri():
-        raise HTTPException(status_code=503, detail="Google OAuth credentials or redirect URI are missing from Render.")
-    state = serializer("yt-google-state").dumps({"nonce": secrets.token_urlsafe(24)})
-    params = {
-        "client_id": client_id(), "redirect_uri": redirect_uri(),
-        "response_type": "code", "scope": SCOPE, "access_type": "offline",
-        "include_granted_scopes": "true", "prompt": "consent", "state": state,
+def public_profile(user):
+    return {
+        "name": user.get("name") or "Google account",
+        "email": user.get("email") or "",
+        "picture": user.get("picture") or "",
     }
-    return RedirectResponse("https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(params), status_code=302)
 
-@app.get("/oauth/youtube/login")
-def youtube_login():
-    return begin_login()
-
-@app.get("/oauth/youtube/start")
-def youtube_start():
-    return begin_login()
 
 def frontend_error(message):
-    return RedirectResponse(frontend_url() + "/?oauth_error=" + quote(str(message)[:240], safe=""), status_code=303)
+    return RedirectResponse(FRONTEND + "/?oauth_error=" + quote(str(message)[:220], safe=""), status_code=303)
 
-def get_channels(token):
+
+def google_channels(access_token):
     response = requests.get(
         "https://www.googleapis.com/youtube/v3/channels",
-        params={"part": "snippet,statistics", "mine": "true", "maxResults": 50},
-        headers={"Authorization": "Bearer " + token}, timeout=25,
+        params={"part": "snippet,statistics,contentDetails", "mine": "true", "maxResults": 50},
+        headers={"Authorization": "Bearer " + access_token},
+        timeout=25,
     )
     data = response.json()
     if response.status_code >= 400:
         raise RuntimeError(data.get("error", {}).get("message") or "YouTube Data API rejected the channel request.")
-    channels = data.get("items") or []
+    return data.get("items") or []
+
+
+def start_google_login(state_payload):
+    if not google_client_id() or not google_client_secret() or not google_redirect_uri():
+        raise HTTPException(status_code=503, detail="Google OAuth credentials or GOOGLE_REDIRECT_URI are missing from Render.")
+    state = sign("yt-google-state").dumps(state_payload)
+    params = {
+        "client_id": google_client_id(),
+        "redirect_uri": google_redirect_uri(),
+        "response_type": "code",
+        "scope": GOOGLE_SCOPE,
+        "access_type": "offline",
+        "include_granted_scopes": "true",
+        "prompt": "consent",
+        "state": state,
+    }
+    return RedirectResponse("https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(params), status_code=302)
+
+
+def exchange_google_code(code):
+    response = requests.post(
+        "https://oauth2.googleapis.com/token",
+        data={
+            "code": code,
+            "client_id": google_client_id(),
+            "client_secret": google_client_secret(),
+            "redirect_uri": google_redirect_uri(),
+            "grant_type": "authorization_code",
+        },
+        timeout=25,
+    )
+    tokens = response.json()
+    if response.status_code >= 400 or not tokens.get("access_token"):
+        raise RuntimeError(tokens.get("error_description") or "Google could not complete authorization.")
+    profile_response = requests.get(
+        "https://openidconnect.googleapis.com/v1/userinfo",
+        headers={"Authorization": "Bearer " + tokens["access_token"]},
+        timeout=20,
+    )
+    if profile_response.status_code >= 400:
+        raise RuntimeError("Google account details could not be read.")
+    profile = profile_response.json()
+    user_id = str(profile.get("sub") or "")
+    email = str(profile.get("email") or "").lower()
+    if not user_id or not email:
+        raise RuntimeError("Google did not return a valid account identity.")
+    channels = google_channels(tokens["access_token"])
     if not channels:
-        raise RuntimeError("This Google account has no YouTube channel available. Choose the Google account that owns your channel.")
-    return channels
+        raise RuntimeError("This Google account has no YouTube channel available.")
+    oauth_store.ensure_schema()
+    user_id = oauth_store.save_user(
+        user_id,
+        email,
+        str(profile.get("name") or ""),
+        str(profile.get("picture") or ""),
+        channels,
+        tokens.get("refresh_token"),
+    )
+    return user_id, channels
+
+
+def client_metadata(client_id):
+    if client_id.startswith("https://"):
+        parsed = urlsplit(client_id)
+        if (
+            parsed.scheme != "https"
+            or parsed.netloc.lower() != "chatgpt.com"
+            or not parsed.path.startswith("/oauth/")
+            or not parsed.path.endswith("/client.json")
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise HTTPException(status_code=400, detail="Unsupported Client ID Metadata Document URL.")
+        try:
+            response = requests.get(client_id, timeout=10, allow_redirects=False)
+            response.raise_for_status()
+            metadata = response.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="ChatGPT client metadata could not be retrieved.")
+        if metadata.get("client_id") and metadata["client_id"] != client_id:
+            raise HTTPException(status_code=400, detail="Client metadata client_id does not match the request.")
+        return {
+            "client_id": client_id,
+            "client_name": metadata.get("client_name") or "ChatGPT",
+            "redirect_uris": metadata.get("redirect_uris") or [],
+        }
+    try:
+        return sign("mcp-dcr-client").loads(client_id, max_age=5 * 365 * 24 * 60 * 60)
+    except (BadSignature, SignatureExpired):
+        raise HTTPException(status_code=400, detail="Unknown or expired OAuth client_id.")
+
+
+def is_safe_redirect(uri):
+    try:
+        parsed = urlsplit(uri)
+    except Exception:
+        return False
+    if parsed.scheme == "https" and parsed.netloc and not parsed.username and not parsed.password:
+        return True
+    return parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+
+
+def normalize_scope(scope):
+    requested = set((scope or "youtube.readonly").split())
+    if not requested.issubset(MCP_SCOPES):
+        raise HTTPException(status_code=400, detail="Unsupported OAuth scope requested.")
+    requested.add("youtube.readonly")
+    return " ".join(sorted(requested))
+
+
+def pkce_challenge(verifier):
+    try:
+        digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid PKCE verifier.")
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+
+def decode_access_token(token):
+    try:
+        data = sign("mcp-access-token").loads(token, max_age=ACCESS_MAX_AGE)
+    except (BadSignature, SignatureExpired):
+        return None
+    if data.get("aud") != MCP_RESOURCE or "youtube.readonly" not in (data.get("scope") or "").split():
+        return None
+    if not oauth_store.get_session_user(data.get("sid") or ""):
+        return None
+    return data
+
+
+def google_access_token(session_id):
+    refresh_token = oauth_store.get_refresh_token(session_id)
+    if not refresh_token:
+        raise RuntimeError("No Google refresh token is stored. Reconnect your YouTube account.")
+    response = requests.post(
+        "https://oauth2.googleapis.com/token",
+        data={
+            "client_id": google_client_id(),
+            "client_secret": google_client_secret(),
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        },
+        timeout=25,
+    )
+    tokens = response.json()
+    if response.status_code >= 400 or not tokens.get("access_token"):
+        raise RuntimeError(tokens.get("error_description") or "Google could not refresh the YouTube permission.")
+    return tokens["access_token"]
+
+
+def yt_api(session_id, endpoint, params):
+    token = google_access_token(session_id)
+    response = requests.get(
+        "https://www.googleapis.com/youtube/v3/" + endpoint,
+        params=params,
+        headers={"Authorization": "Bearer " + token},
+        timeout=30,
+    )
+    data = response.json()
+    if response.status_code >= 400:
+        raise RuntimeError(data.get("error", {}).get("message") or "YouTube Data API request failed.")
+    return data
+
+
+def current_session():
+    session_id = CURRENT_MCP_SESSION.get()
+    if not session_id:
+        raise RuntimeError("Connect your Google/YouTube account in the ChatGPT authorization dialog first.")
+    return session_id
+
+
+# MCP server and its lifespan are created before the FastAPI app.
+mcp = FastMCP("YouTube Agent", stateless_http=True, json_response=True)
+mcp_http_app = mcp.streamable_http_app()
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    oauth_store.ensure_schema()
+    async with mcp.session_manager.run():
+        yield
+
+
+app = FastAPI(title="YouTube Agent MCP", version=VERSION, lifespan=lifespan)
+frontend_origin = urlsplit(FRONTEND)
+allowed_origins = {
+    frontend_origin.scheme + "://" + frontend_origin.netloc,
+    "https://mcpagent.web.app",
+    "https://mcpagent.firebaseapp.com",
+}
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=sorted(origin for origin in allowed_origins if origin != "://"),
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Mcp-Session-Id", "MCP-Protocol-Version"],
+)
+
+
+@app.get("/")
+def root():
+    return {
+        "service": "YouTube Agent MCP",
+        "version": VERSION,
+        "mcp_endpoint": MCP_RESOURCE,
+        "health": "/healthz",
+        "authorization_server": ISSUER + "/.well-known/oauth-authorization-server",
+    }
+
+
+@app.get("/healthz")
+def healthz():
+    skill_count = len(list((SKILLS_ROOT / "skills").glob("yt-*/SKILL.md"))) if (SKILLS_ROOT / "skills").exists() else 0
+    return {
+        "ok": True,
+        "service": "youtube-agent-mcp",
+        "version": VERSION,
+        "database_ready": True,
+        "google_oauth_ready": bool(google_client_id() and google_client_secret() and google_redirect_uri()),
+        "google_redirect_uri": google_redirect_uri(),
+        "mcp_endpoint": MCP_RESOURCE,
+        "oauth_metadata": ISSUER + "/.well-known/oauth-authorization-server",
+        "cimd_supported": True,
+        "dcr_supported": True,
+        "skills_installed": skill_count,
+    }
+
+
+@app.get("/oauth/youtube/login")
+def youtube_login():
+    return start_google_login({"mode": "frontend", "nonce": secrets.token_urlsafe(24)})
+
+
+@app.get("/oauth/youtube/start")
+def youtube_start():
+    return youtube_login()
+
 
 @app.get("/oauth/youtube/callback")
 def youtube_callback(code: str = "", state: str = "", error: str = ""):
-    if error:
-        return frontend_error("Google authorization was not completed: " + error)
-    if not code or not state:
-        return frontend_error("Google did not return the required authorization code.")
     try:
-        serializer("yt-google-state").loads(state, max_age=600)
+        state_data = sign("yt-google-state").loads(state, max_age=600) if state else None
     except SignatureExpired:
+        state_data = None
         return frontend_error("The Google login request expired. Start again.")
     except BadSignature:
+        state_data = None
         return frontend_error("Google login state could not be verified. Start again.")
+
+    if state_data and state_data.get("mode") == "chatgpt":
+        auth = state_data.get("authorization") or {}
+        target = auth.get("redirect_uri") or ""
+        params = {"state": auth.get("state") or ""}
+        if error:
+            params.update({"error": "access_denied", "error_description": "Google authorization was not completed."})
+            return RedirectResponse(target + "?" + urlencode(params), status_code=303)
+        if not code or not target:
+            params.update({"error": "invalid_request", "error_description": "Google did not return the required code."})
+            return RedirectResponse(target + "?" + urlencode(params), status_code=303)
+        try:
+            user_id, _channels = exchange_google_code(code)
+            session_id = oauth_store.create_session(user_id)
+            one_time_code = secrets.token_urlsafe(40)
+            oauth_store.create_mcp_auth_code(
+                one_time_code,
+                session_id,
+                auth["client_id"],
+                auth["redirect_uri"],
+                auth["code_challenge"],
+                auth["scope"],
+                auth["resource"],
+            )
+            params = {"code": one_time_code}
+            if auth.get("state"):
+                params["state"] = auth["state"]
+            return RedirectResponse(target + ("&" if "?" in target else "?") + urlencode(params), status_code=303)
+        except Exception as exc:
+            print("ChatGPT OAuth callback failed:", type(exc).__name__, str(exc)[:200])
+            params.update({"error": "server_error", "error_description": str(exc)[:200]})
+            return RedirectResponse(target + ("&" if "?" in target else "?") + urlencode(params), status_code=303)
+
+    if error:
+        return frontend_error("Google authorization was not completed: " + error)
+    if not code or not state_data:
+        return frontend_error("Google did not return the required authorization code.")
     try:
-        token_response = requests.post("https://oauth2.googleapis.com/token", data={
-            "code": code, "client_id": client_id(), "client_secret": client_secret(),
-            "redirect_uri": redirect_uri(), "grant_type": "authorization_code",
-        }, timeout=25)
-        tokens = token_response.json()
-        if token_response.status_code >= 400 or not tokens.get("access_token"):
-            return frontend_error(tokens.get("error_description") or "Google could not complete the authorization.")
-        profile_response = requests.get(
-            "https://openidconnect.googleapis.com/v1/userinfo",
-            headers={"Authorization": "Bearer " + tokens["access_token"]}, timeout=20,
-        )
-        if profile_response.status_code >= 400:
-            return frontend_error("Google account details could not be read.")
-        profile = profile_response.json()
-        uid, email = str(profile.get("sub") or ""), str(profile.get("email") or "").lower()
-        if not uid or not email:
-            return frontend_error("Google did not return an account identity.")
-        channels = get_channels(tokens["access_token"])
-        oauth_store.ensure_schema()
-        uid = oauth_store.save_user(uid, email, str(profile.get("name") or ""), str(profile.get("picture") or ""), channels, tokens.get("refresh_token"))
+        user_id, _channels = exchange_google_code(code)
         one_time_code = secrets.token_urlsafe(36)
-        oauth_store.create_code(one_time_code, uid)
-        return RedirectResponse(frontend_url() + "/?oauth_code=" + quote(one_time_code, safe=""), status_code=303)
+        oauth_store.create_code(one_time_code, user_id)
+        return RedirectResponse(FRONTEND + "/?oauth_code=" + quote(one_time_code, safe=""), status_code=303)
     except Exception as exc:
-        print("OAuth callback failed:", type(exc).__name__)
-        return frontend_error(str(exc) or "YouTube login failed. Try again.")
+        print("Frontend Google OAuth callback failed:", type(exc).__name__, str(exc)[:200])
+        return frontend_error(str(exc) or "YouTube login failed.")
 
-class ExchangeBody(BaseModel):
-    code: str
 
-def authenticated_user(authorization):
-    if not authorization or not authorization.lower().startswith("bearer "):
+class ExchangeBody(dict):
+    pass
+
+
+def frontend_user(authorization):
+    if not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Your login session is missing. Connect Google again.")
     try:
-        data = serializer("yt-session").loads(authorization.split(" ", 1)[1].strip(), max_age=SESSION_AGE)
-        sid = data.get("sid")
+        payload = sign("yt-session").loads(authorization.split(" ", 1)[1].strip(), max_age=SESSION_MAX_AGE)
     except (BadSignature, SignatureExpired):
         raise HTTPException(status_code=401, detail="Your login session expired. Connect Google again.")
-    user = oauth_store.get_session_user(sid) if sid else None
+    session_id = payload.get("sid")
+    user = oauth_store.get_session_user(session_id) if session_id else None
     if not user:
-        raise HTTPException(status_code=401, detail="Your login session is no longer active. Connect Google again.")
-    return sid, user
+        raise HTTPException(status_code=401, detail="Your login session is no longer active.")
+    return session_id, user
 
-def public_profile(user):
-    return {"name": user.get("name") or "Google account", "email": user.get("email") or "", "picture": user.get("picture") or ""}
 
 @app.post("/oauth/youtube/exchange")
-def exchange_code(body: ExchangeBody):
-    uid = oauth_store.consume_code(body.code.strip())
-    if not uid:
-        raise HTTPException(status_code=400, detail="The login link expired or was already used. Connect Google again.")
-    sid = oauth_store.create_session(uid)
-    user = oauth_store.get_session_user(sid)
-    if not user:
-        raise HTTPException(status_code=500, detail="The login session could not be created.")
-    return {"session_token": serializer("yt-session").dumps({"sid": sid}), "expires_in": SESSION_AGE, "profile": public_profile(user), "channels": user.get("channels") or []}
+async def frontend_exchange(request: Request):
+    body = await request.json()
+    user_id = oauth_store.consume_code(str(body.get("code") or "").strip())
+    if not user_id:
+        raise HTTPException(status_code=400, detail="The login link expired or was already used.")
+    session_id = oauth_store.create_session(user_id)
+    user = oauth_store.get_session_user(session_id)
+    return {
+        "session_token": sign("yt-session").dumps({"sid": session_id}),
+        "expires_in": SESSION_MAX_AGE,
+        "profile": public_profile(user),
+        "channels": user.get("channels") or [],
+    }
+
 
 @app.get("/api/youtube/channel")
-def channel(authorization: str = Header(default="")):
-    _, user = authenticated_user(authorization)
+def frontend_channel(authorization: str = Header(default="")):
+    _, user = frontend_user(authorization)
     return {"profile": public_profile(user), "channels": user.get("channels") or []}
 
+
 @app.post("/api/youtube/refresh")
-def refresh(authorization: str = Header(default="")):
-    sid, user = authenticated_user(authorization)
-    refresh_token = oauth_store.get_refresh_token(sid)
-    if not refresh_token:
-        raise HTTPException(status_code=401, detail="No saved Google refresh permission. Connect Google again.")
-    response = requests.post("https://oauth2.googleapis.com/token", data={
-        "client_id": client_id(), "client_secret": client_secret(),
-        "refresh_token": refresh_token, "grant_type": "refresh_token",
-    }, timeout=25)
-    tokens = response.json()
-    if response.status_code >= 400 or not tokens.get("access_token"):
-        raise HTTPException(status_code=502, detail=tokens.get("error_description") or "Google could not refresh the YouTube permission.")
-    channels = get_channels(tokens["access_token"])
-    oauth_store.update_channels(sid, channels)
-    user = oauth_store.get_session_user(sid)
+def frontend_refresh(authorization: str = Header(default="")):
+    session_id, user = frontend_user(authorization)
+    channels = google_channels(google_access_token(session_id))
+    oauth_store.update_channels(session_id, channels)
     return {"profile": public_profile(user), "channels": channels}
 
+
 @app.post("/oauth/youtube/logout")
-def logout(authorization: str = Header(default="")):
+def frontend_logout(authorization: str = Header(default="")):
     if authorization.lower().startswith("bearer "):
         try:
-            data = serializer("yt-session").loads(authorization.split(" ", 1)[1].strip(), max_age=SESSION_AGE)
-            if data.get("sid"):
-                oauth_store.delete_session(data["sid"])
+            payload = sign("yt-session").loads(authorization.split(" ", 1)[1].strip(), max_age=SESSION_MAX_AGE)
+            if payload.get("sid"):
+                oauth_store.delete_session(payload["sid"])
         except Exception:
             pass
     return {"ok": True}
+
+
+# OAuth 2.1 authorization server for ChatGPT custom MCP.
+def authorization_metadata():
+    return {
+        "issuer": ISSUER,
+        "authorization_endpoint": ISSUER + "/oauth/authorize",
+        "token_endpoint": ISSUER + "/oauth/token",
+        "registration_endpoint": ISSUER + "/oauth/register",
+        "revocation_endpoint": ISSUER + "/oauth/revoke",
+        "response_types_supported": ["code"],
+        "response_modes_supported": ["query"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "code_challenge_methods_supported": ["S256"],
+        "scopes_supported": sorted(MCP_SCOPES),
+        "client_id_metadata_document_supported": True,
+    }
+
+
+def protected_resource_metadata():
+    return {
+        "resource": MCP_RESOURCE,
+        "authorization_servers": [ISSUER],
+        "scopes_supported": sorted(MCP_SCOPES),
+        "bearer_methods_supported": ["header"],
+    }
+
+
+@app.get("/.well-known/oauth-authorization-server")
+@app.get("/.well-known/openid-configuration")
+def oauth_server_metadata():
+    return authorization_metadata()
+
+
+@app.get("/.well-known/oauth-protected-resource")
+@app.get("/.well-known/oauth-protected-resource/mcp")
+@app.get("/mcp/.well-known/oauth-protected-resource")
+def oauth_resource_metadata():
+    return protected_resource_metadata()
+
+
+@app.post("/oauth/register")
+async def oauth_register(request: Request):
+    body = await request.json()
+    redirect_uris = body.get("redirect_uris") or []
+    if not isinstance(redirect_uris, list) or not redirect_uris:
+        raise HTTPException(status_code=400, detail="redirect_uris must contain at least one callback URL.")
+    if not all(isinstance(uri, str) and is_safe_redirect(uri) for uri in redirect_uris):
+        raise HTTPException(status_code=400, detail="Only HTTPS callback URLs or localhost callbacks are accepted.")
+    grant_types = body.get("grant_types") or ["authorization_code", "refresh_token"]
+    if "authorization_code" not in grant_types:
+        raise HTTPException(status_code=400, detail="authorization_code is required.")
+    name = str(body.get("client_name") or body.get("application_name") or "ChatGPT MCP Client")[:120]
+    client_data = {
+        "client_name": name,
+        "redirect_uris": redirect_uris,
+        "token_endpoint_auth_method": "none",
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+    }
+    client_id = sign("mcp-dcr-client").dumps(client_data)
+    return {
+        "client_id": client_id,
+        "client_name": name,
+        "redirect_uris": redirect_uris,
+        "grant_types": client_data["grant_types"],
+        "response_types": client_data["response_types"],
+        "token_endpoint_auth_method": "none",
+        "client_id_issued_at": 0,
+        "client_secret_expires_at": 0,
+    }
+
+
+@app.get("/oauth/authorize")
+def oauth_authorize(
+    response_type: str,
+    client_id: str,
+    redirect_uri: str,
+    code_challenge: str,
+    code_challenge_method: str,
+    state: str = "",
+    scope: str = "youtube.readonly",
+    resource: str = "",
+):
+    if response_type != "code":
+        raise HTTPException(status_code=400, detail="Only authorization_code is supported.")
+    if code_challenge_method != "S256" or not code_challenge:
+        raise HTTPException(status_code=400, detail="PKCE S256 is required.")
+    client = client_metadata(client_id)
+    if redirect_uri not in (client.get("redirect_uris") or []):
+        raise HTTPException(status_code=400, detail="redirect_uri is not registered for this client.")
+    if not is_safe_redirect(redirect_uri):
+        raise HTTPException(status_code=400, detail="Unsafe redirect_uri.")
+    requested_resource = resource or MCP_RESOURCE
+    if requested_resource != MCP_RESOURCE:
+        raise HTTPException(status_code=400, detail="OAuth resource does not match this MCP server.")
+    auth = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "code_challenge": code_challenge,
+        "scope": normalize_scope(scope),
+        "resource": requested_resource,
+        "state": state,
+    }
+    return start_google_login({
+        "mode": "chatgpt",
+        "nonce": secrets.token_urlsafe(24),
+        "authorization": auth,
+    })
+
+
+@app.post("/oauth/token")
+async def oauth_token(request: Request):
+    # Parse application/x-www-form-urlencoded without requiring python-multipart.
+    raw = (await request.body()).decode("utf-8", errors="replace")
+    form = {key: values[-1] for key, values in parse_qs(raw, keep_blank_values=True).items()}
+    grant_type = form.get("grant_type", "")
+    client_id = form.get("client_id", "")
+    resource = form.get("resource") or MCP_RESOURCE
+    if resource != MCP_RESOURCE:
+        raise HTTPException(status_code=400, detail="Token resource does not match this MCP server.")
+
+    if grant_type == "authorization_code":
+        code = form.get("code", "")
+        redirect_uri = form.get("redirect_uri", "")
+        verifier = form.get("code_verifier", "")
+        if not code or not verifier:
+            raise HTTPException(status_code=400, detail="code and code_verifier are required.")
+        grant = oauth_store.consume_mcp_auth_code(code)
+        if not grant:
+            raise HTTPException(status_code=400, detail="Authorization code is invalid, expired or already used.")
+        if grant["client_id"] != client_id or grant["redirect_uri"] != redirect_uri:
+            raise HTTPException(status_code=400, detail="OAuth client or redirect_uri mismatch.")
+        if not hmac.compare_digest(pkce_challenge(verifier), grant["code_challenge"]):
+            raise HTTPException(status_code=400, detail="PKCE verification failed.")
+        session_id = grant["session_id"]
+        scope = grant["scope"]
+    elif grant_type == "refresh_token":
+        try:
+            data = sign("mcp-refresh-token").loads(form.get("refresh_token", ""), max_age=SESSION_MAX_AGE)
+        except (BadSignature, SignatureExpired):
+            raise HTTPException(status_code=400, detail="Refresh token is invalid or expired.")
+        if data.get("client_id") != client_id or data.get("resource") != resource:
+            raise HTTPException(status_code=400, detail="Refresh token client or resource mismatch.")
+        session_id = data.get("sid")
+        scope = data.get("scope") or "youtube.readonly"
+    else:
+        raise HTTPException(status_code=400, detail="Unsupported grant_type.")
+
+    user = oauth_store.get_session_user(session_id) if session_id else None
+    if not user:
+        raise HTTPException(status_code=400, detail="Google login session is no longer active. Authorize again.")
+    access_token = sign("mcp-access-token").dumps({
+        "sid": session_id,
+        "sub": user["user_id"],
+        "iss": ISSUER,
+        "aud": MCP_RESOURCE,
+        "scope": scope,
+        "client_id": client_id,
+    })
+    refresh_token = sign("mcp-refresh-token").dumps({
+        "sid": session_id,
+        "client_id": client_id,
+        "resource": MCP_RESOURCE,
+        "scope": scope,
+    })
+    return JSONResponse({
+        "access_token": access_token,
+        "token_type": "Bearer",
+        "expires_in": ACCESS_MAX_AGE,
+        "refresh_token": refresh_token,
+        "scope": scope,
+    }, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+
+
+@app.post("/oauth/revoke")
+async def oauth_revoke(request: Request):
+    raw = (await request.body()).decode("utf-8", errors="replace")
+    form = {key: values[-1] for key, values in parse_qs(raw, keep_blank_values=True).items()}
+    token = form.get("token", "")
+    for salt in ("mcp-refresh-token", "mcp-access-token"):
+        try:
+            data = sign(salt).loads(token, max_age=SESSION_MAX_AGE)
+            if data.get("sid"):
+                oauth_store.delete_session(data["sid"])
+            break
+        except Exception:
+            continue
+    return JSONResponse({}, headers={"Cache-Control": "no-store"})
+
+
+# Protect the MCP transport while leaving public OAuth discovery/authorization endpoints open.
+class MCPBearerAuth:
+    def __init__(self, inner_app):
+        self.inner_app = inner_app
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path") or ""
+        if scope.get("type") != "http" or not path.startswith("/mcp"):
+            await self.inner_app(scope, receive, send)
+            return
+        headers = {
+            key.decode("latin1").lower(): value.decode("latin1")
+            for key, value in scope.get("headers", [])
+        }
+        authorization = headers.get("authorization", "")
+        token = authorization.split(" ", 1)[1].strip() if authorization.lower().startswith("bearer ") else ""
+        payload = decode_access_token(token) if token else None
+        if not payload:
+            response = JSONResponse(
+                {"error": "unauthorized", "message": "Authorize this MCP server with your Google/YouTube account."},
+                status_code=401,
+                headers={
+                    "WWW-Authenticate": f'Bearer resource_metadata="{ISSUER}/.well-known/oauth-protected-resource"',
+                    "Cache-Control": "no-store",
+                },
+            )
+            await response(scope, receive, send)
+            return
+        reset = CURRENT_MCP_SESSION.set(payload["sid"])
+        try:
+            await self.inner_app(scope, receive, send)
+        finally:
+            CURRENT_MCP_SESSION.reset(reset)
+
+
+# Read-only YouTube MCP tools.
+@mcp.tool()
+def get_my_youtube_channel() -> dict:
+    """Get the connected user's YouTube channel profile and subscriber/video statistics."""
+    data = yt_api(current_session(), "channels", {"part": "snippet,statistics,contentDetails", "mine": "true", "maxResults": 50})
+    return {"channels": data.get("items") or []}
+
+
+@mcp.tool()
+def list_my_youtube_videos(max_results: int = 10) -> dict:
+    """List the signed-in user's latest uploaded videos and their public statistics."""
+    sid = current_session()
+    channels = yt_api(sid, "channels", {"part": "contentDetails", "mine": "true", "maxResults": 50}).get("items") or []
+    if not channels:
+        return {"videos": []}
+    uploads = channels[0].get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads")
+    if not uploads:
+        return {"videos": []}
+    count = max(1, min(int(max_results), 50))
+    playlist = yt_api(sid, "playlistItems", {"part": "snippet,contentDetails", "playlistId": uploads, "maxResults": count})
+    ids = [
+        item.get("contentDetails", {}).get("videoId")
+        for item in playlist.get("items", [])
+        if item.get("contentDetails", {}).get("videoId")
+    ]
+    if not ids:
+        return {"videos": []}
+    videos = yt_api(sid, "videos", {"part": "snippet,statistics,contentDetails", "id": ",".join(ids), "maxResults": len(ids)})
+    return {"videos": videos.get("items") or []}
+
+
+@mcp.tool()
+def search_youtube_videos(query: str, max_results: int = 10) -> dict:
+    """Search public YouTube videos by query using YouTube Data API."""
+    if not query.strip():
+        raise ValueError("query is required")
+    return yt_api(current_session(), "search", {
+        "part": "snippet", "type": "video", "q": query.strip(),
+        "maxResults": max(1, min(int(max_results), 25)), "order": "relevance",
+    })
+
+
+@mcp.tool()
+def get_youtube_video_details(video_id: str) -> dict:
+    """Get a video's title, description, duration, views, likes and channel information."""
+    if not video_id.strip():
+        raise ValueError("video_id is required")
+    return yt_api(current_session(), "videos", {
+        "part": "snippet,statistics,contentDetails", "id": video_id.strip(), "maxResults": 1,
+    })
+
+
+@mcp.tool()
+def list_youtube_video_comments(video_id: str, max_results: int = 30) -> dict:
+    """Read top-level comments for a YouTube video. This tool never posts comments."""
+    if not video_id.strip():
+        raise ValueError("video_id is required")
+    return yt_api(current_session(), "commentThreads", {
+        "part": "snippet,replies", "videoId": video_id.strip(),
+        "maxResults": max(1, min(int(max_results), 100)),
+        "order": "relevance", "textFormat": "plainText",
+    })
+
+
+SKILLS = {
+    "yt-script": "Write a YouTube script with five scored hook options and retention beats.",
+    "yt-package": "Create and lint a YouTube title and thumbnail pairing.",
+    "yt-edit": "Create a timecoded edit decision list from an SRT, VTT or transcript.",
+    "yt-comment": "Triage YouTube comments and draft replies; does not post.",
+    "yt-plan": "Create a realistic YouTube weekly or monthly content plan.",
+    "yt-viral": "Rank public niche-video outliers against each channel's own median.",
+    "yt-retention": "Analyze a YouTube Studio audience-retention CSV.",
+    "yt-shorts": "Find self-contained Shorts inside a long-video transcript and write new hooks.",
+    "yt-seo": "Write a YouTube description, focused tags and search queries.",
+    "yt-chapters": "Generate and validate YouTube chapters from a transcript.",
+    "yt-audit": "Audit channel packaging, hooks, rhythm and retention, ending with one priority fix.",
+}
+
+
+def skill_text(slug):
+    path = SKILLS_ROOT / "skills" / slug / "SKILL.md"
+    if not path.is_file():
+        raise RuntimeError("The upstream YouTube skill pack is missing from this Render build.")
+    return path.read_text(encoding="utf-8")
+
+
+def add_skill_tool(slug, description):
+    def load_skill() -> str:
+        """Load the complete upstream instructions for this YouTube skill."""
+        return skill_text(slug)
+    load_skill.__name__ = "load_" + slug.replace("-", "_") + "_skill"
+    mcp.tool(name=load_skill.__name__, description=description)(load_skill)
+
+
+for skill_slug, skill_description in SKILLS.items():
+    add_skill_tool(skill_slug, skill_description)
+
+
+def run_skill_helper(relative_path, input_text, suffix, options=None):
+    script = SKILLS_ROOT / relative_path
+    if not script.is_file():
+        raise RuntimeError("The upstream YouTube helper script was not installed.")
+    with tempfile.TemporaryDirectory(prefix="yt-skill-") as directory:
+        source = Path(directory) / ("input" + suffix)
+        source.write_text(input_text, encoding="utf-8")
+        command = [sys.executable, str(script), str(source)] + [str(arg) for arg in (options or [])]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=45, check=False)
+        if result.returncode:
+            raise RuntimeError((result.stderr or result.stdout or "YouTube helper failed.")[:3000])
+        return (result.stdout or "").strip() or (result.stderr or "").strip()
+
+
+@mcp.tool()
+def score_youtube_hook(hook: str) -> str:
+    """Run the upstream yt-script hookscore.py helper on a proposed hook."""
+    script = SKILLS_ROOT / "skills/yt-script/hookscore.py"
+    result = subprocess.run([sys.executable, str(script), "--hook", hook], capture_output=True, text=True, timeout=30)
+    if result.returncode:
+        raise RuntimeError(result.stderr or "Hook scoring failed.")
+    return result.stdout.strip()
+
+
+@mcp.tool()
+def lint_youtube_title_thumbnail(title: str, thumbnail_text: str) -> str:
+    """Run the upstream yt-package title and thumbnail linter."""
+    script = SKILLS_ROOT / "skills/yt-package/title.py"
+    result = subprocess.run(
+        [sys.executable, str(script), "--title", title, "--thumb", thumbnail_text],
+        capture_output=True, text=True, timeout=30,
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr or "Title/thumbnail lint failed.")
+    return result.stdout.strip()
+
+
+@mcp.tool()
+def create_youtube_edit_decision_list(transcript_srt: str) -> str:
+    """Use the upstream yt-edit helper to return timecoded cuts and filler cues."""
+    return run_skill_helper("skills/yt-edit/deadair.py", transcript_srt, ".srt", ["--json"])
+
+
+@mcp.tool()
+def generate_youtube_chapters(transcript_srt: str, target_count: int = 8) -> str:
+    """Use the upstream yt-chapters helper to generate and validate chapters."""
+    return run_skill_helper("skills/yt-chapters/chapters.py", transcript_srt, ".srt", ["--target", max(3, min(int(target_count), 30))])
+
+
+@mcp.tool()
+def analyze_youtube_retention(retention_csv: str, duration_seconds: int = 0) -> str:
+    """Use the upstream yt-retention helper to analyze a YouTube Studio CSV export."""
+    options = ["--duration", int(duration_seconds)] if duration_seconds > 0 else []
+    return run_skill_helper("skills/yt-retention/retention.py", retention_csv, ".csv", options)
+
+
+@mcp.tool()
+def rank_viral_youtube_videos(collected_videos_json: str, minimum_channel_multiple: float = 2.0) -> str:
+    """Use the upstream yt-viral helper to rank public-video outliers by channel median."""
+    minimum = max(1.0, min(float(minimum_channel_multiple), 100.0))
+    return run_skill_helper("skills/yt-viral/swipe.py", collected_videos_json, ".json", ["--min", minimum])
+
+
+@mcp.tool()
+def get_youtube_voice_profile_template() -> str:
+    """Return the upstream templates/voice.md starter template."""
+    template = SKILLS_ROOT / "templates" / "voice.md"
+    if not template.is_file():
+        raise RuntimeError("The upstream voice profile template is missing.")
+    return template.read_text(encoding="utf-8")
+
+
+# The MCP SDK app serves its Streamable HTTP transport at /mcp.
+# Mount it last so the frontend and OAuth routes above remain reachable.
+app.mount("/", MCPBearerAuth(mcp_http_app))
