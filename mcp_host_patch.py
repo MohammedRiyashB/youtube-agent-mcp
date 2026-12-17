@@ -1,33 +1,30 @@
-"""Configure MCP transport security for the public Render hostname.
+"""Allow this Render service hostname through MCP SDK v1.30 host validation.
 
-The MCP Python SDK enables DNS-rebinding protection by default for Streamable
-HTTP apps. Behind Render, that default rejects the public Host header with
-HTTP 421 unless the deployed hostname is explicitly allowed.
+The SDK v1.30.0 middleware accepts TransportSecuritySettings at middleware
+construction, but FastMCP.streamable_http_app() has no transport_security
+keyword. Extend each middleware instance's existing allowlists instead.
 """
-from mcp.server.fastmcp import FastMCP
-from mcp.server.transport_security import TransportSecuritySettings
+from mcp.server.transport_security import TransportSecurityMiddleware
 
 _RENDER_HOST = "youtube-agent-mcp.onrender.com"
-_SECURITY = TransportSecuritySettings(
-    enable_dns_rebinding_protection=True,
-    allowed_hosts=[
-        _RENDER_HOST,
-        f"{_RENDER_HOST}:*",
-    ],
-    allowed_origins=[
-        f"https://{_RENDER_HOST}",
-    ],
-)
+_RENDER_ORIGIN = f"https://{_RENDER_HOST}"
 
-_original_streamable_http_app = FastMCP.streamable_http_app
+_original_init = TransportSecurityMiddleware.__init__
 
 
-def _streamable_http_app_with_render_host(self, *args, **kwargs):
-    # Keep any explicit security policy supplied by the application.
-    if kwargs.get("transport_security") is None:
-        kwargs["transport_security"] = _SECURITY
-    return _original_streamable_http_app(self, *args, **kwargs)
+def _init_with_render_allowlist(self, settings=None):
+    _original_init(self, settings)
+
+    # Preserve the SDK's current protections and all preconfigured entries.
+    if _RENDER_HOST not in self.settings.allowed_hosts:
+        self.settings.allowed_hosts.append(_RENDER_HOST)
+    render_port_pattern = f"{_RENDER_HOST}:*"
+    if render_port_pattern not in self.settings.allowed_hosts:
+        self.settings.allowed_hosts.append(render_port_pattern)
+
+    if _RENDER_ORIGIN not in self.settings.allowed_origins:
+        self.settings.allowed_origins.append(_RENDER_ORIGIN)
 
 
-# Patch before app:app is imported by Uvicorn.
-FastMCP.streamable_http_app = _streamable_http_app_with_render_host
+# This middleware class is the one used by MCP SDK v1.30.0.
+TransportSecurityMiddleware.__init__ = _init_with_render_allowlist
