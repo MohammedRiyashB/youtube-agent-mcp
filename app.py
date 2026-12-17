@@ -703,7 +703,7 @@ def get_public_channel_recent_videos(channel_id: str, max_results: int = 20) -> 
 # ---------- authenticated channel, analytics and comments ----------
 @mcp.tool(meta={"securitySchemes": [{"type": "oauth2", "scopes": ["ytagent"]}], "openai/profile": True})
 @require_user_auth
-def get_my_youtube_profile() -> dict:
+def get_my_youtube_profile() -> CallToolResult:
     """Return the stable identity and display details for the connected Google account."""
     subject = current_subject()
     account = oauth_store.get_google_user(subject) if subject else None
@@ -711,13 +711,19 @@ def get_my_youtube_profile() -> dict:
         raise RuntimeError("No linked Google account exists for this ChatGPT connection.")
     channels = api_call("channels", {"part": "snippet", "mine": "true"}, subject=subject).get("items", [])
     channel_name = channels[0].get("snippet", {}).get("title", "") if channels else ""
-    display_name = channel_name or account.get("email") or "YouTube account"
-    return {
-        "id": subject,
-        "name": display_name,
-        "email": account.get("email", ""),
-        "nickname": display_name,
-    }
+    profile = {"id": subject}
+    if channel_name:
+        profile["name"] = channel_name
+        profile["nickname"] = channel_name
+    if account.get("email"):
+        profile["email"] = account["email"]
+        if not channel_name:
+            profile["nickname"] = account["email"]
+    encoded = json.dumps(profile, ensure_ascii=False, separators=(",", ":"))
+    return CallToolResult(
+        content=[TextContent(type="text", text=encoded)],
+        structuredContent=profile,
+    )
 
 
 @mcp.tool(meta={"securitySchemes": [{"type": "oauth2", "scopes": ["ytagent"]}]})
@@ -889,6 +895,28 @@ def prepare_youtube_video_upload(video_url: str, title: str, description: str = 
 # ---------- ASGI app ----------
 app = mcp.streamable_http_app()
 
+async def oauth_server_metadata(_: Request):
+    base = public_base_url()
+    return JSONResponse({
+        "issuer": base,
+        "authorization_endpoint": base + "/authorize",
+        "token_endpoint": base + "/token",
+        "registration_endpoint": base + "/register",
+        "revocation_endpoint": base + "/revoke",
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_methods_supported": [
+            "none", "client_secret_post", "client_secret_basic"
+        ],
+        "revocation_endpoint_auth_methods_supported": [
+            "none", "client_secret_post", "client_secret_basic"
+        ],
+        "code_challenge_methods_supported": ["S256"],
+        "scopes_supported": ["ytagent"],
+        "authorization_response_iss_parameter_supported": False,
+    }, headers={"Cache-Control": "public, max-age=3600"})
+
+
 async def mcp_oauth_login(request: Request):
     try:
         google_url = oauth_provider.google_authorize_url(request.query_params.get("state", ""))
@@ -951,7 +979,8 @@ async def approve_action(request: Request):
     except Exception as exc:
         return HTMLResponse(f"<main style='font:16px system-ui;max-width:760px;margin:36px auto;padding:20px'><h1>Action failed</h1><pre>{html.escape(str(exc))}</pre><p>The approval was consumed to prevent duplicate writes. Prepare it again after correcting the issue.</p></main>", status_code=500)
 
-app.router.routes.insert(0, Route("/healthz", health, methods=["GET"]))
+app.router.routes.insert(0, Route("/.well-known/oauth-authorization-server", oauth_server_metadata, methods=["GET"]))
+app.router.routes.insert(1, Route("/healthz", health, methods=["GET"]))
 app.router.routes.insert(1, Route("/oauth/login", mcp_oauth_login, methods=["GET"]))
 app.router.routes.insert(2, Route("/oauth/login/callback", mcp_oauth_login_callback, methods=["POST"]))
 app.router.routes.insert(3, Route("/approve/{token}", approve_action, methods=["GET", "POST"]))
@@ -982,8 +1011,22 @@ async def _list_tools_with_security_schemes():
     for tool in listed:
         schemes = OAUTH_ONLY_SECURITY_SCHEMES if tool.name in PRIVATE_TOOL_NAMES else NOAUTH_SECURITY_SCHEMES
         meta = dict(tool.meta or {})
-        meta["securitySchemes"] = schemes
+        meta.pop("securitySchemes", None)
+        update = {"meta": meta, "securitySchemes": schemes}
         if tool.name == "get_my_youtube_profile":
             meta["openai/profile"] = True
-        result.append(tool.model_copy(update={"meta": meta, "securitySchemes": schemes}))
+            update["meta"] = meta
+            update["outputSchema"] = {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "minLength": 1, "pattern": r"\\S"},
+                    "name": {"type": "string"},
+                    "email": {"type": "string"},
+                    "nickname": {"type": "string"},
+                },
+                "required": ["id"],
+                "additionalProperties": False,
+            }
+        result.append(tool.model_copy(update=update))
     return result
