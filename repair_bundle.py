@@ -121,12 +121,19 @@ end_record = struct.pack(
 
 fixed = bytes(raw[:central_offset]) + central_directory + end_record
 with zipfile.ZipFile(io.BytesIO(fixed), "r") as archive:
-    bad_entry = archive.testzip()
-    if bad_entry is not None:
-        raise RuntimeError(f"ZIP CRC check failed for: {bad_entry}")
     names = archive.namelist()
     if "youtube-agent-mcp/requirements.txt" not in names:
         raise RuntimeError("requirements.txt is missing after archive repair.")
+    for info in archive.infolist():
+        print(f"Checking archive entry: {info.filename}", flush=True)
+        try:
+            with archive.open(info, "r") as handle:
+                while handle.read(64 * 1024):
+                    pass
+        except Exception as exc:
+            raise RuntimeError(
+                f"ARCHIVE_ENTRY_CORRUPT:{info.filename}:{type(exc).__name__}:{exc}"
+            ) from exc
     print(f"Repaired and verified ZIP: {len(names)} entries")
 
 OUTPUT.write_bytes(fixed)
