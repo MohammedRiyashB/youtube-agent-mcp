@@ -29,8 +29,8 @@ VERSION = "2.0.0"
 ISSUER = (os.getenv("MCP_PUBLIC_BASE_URL") or "https://youtube-agent-mcp-oauth-staging.onrender.com").strip().rstrip("/")
 MCP_RESOURCE = (os.getenv("MCP_RESOURCE_URL") or (ISSUER + "/mcp")).strip()
 FRONTEND = (os.getenv("FRONTEND_URL") or "https://mcpagent.web.app").strip().rstrip("/")
-GOOGLE_SCOPE = "openid email profile https://www.googleapis.com/auth/youtube.readonly"
-MCP_SCOPES = {"youtube.readonly"}
+GOOGLE_SCOPE = "openid email profile https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube https://www.googleapis.com/auth/youtube.force-ssl https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/yt-analytics.readonly https://www.googleapis.com/auth/yt-analytics-monetary.readonly https://www.googleapis.com/auth/youtubepartner"
+MCP_SCOPES = {"youtube.readonly", "youtube", "youtube.force-ssl", "youtube.upload", "yt-analytics.readonly", "yt-analytics-monetary.readonly", "youtubepartner"}
 SESSION_MAX_AGE = 30 * 24 * 60 * 60
 ACCESS_MAX_AGE = 60 * 60
 SKILLS_ROOT = Path(os.getenv("YOUTUBE_SKILLS_DIR") or (Path(__file__).resolve().parent / "vendor" / "youtube-agent-skill"))
@@ -248,19 +248,45 @@ def yt_api(session_id, endpoint, params):
     return data
 
 
+
+def google_api_request(session_id, method, url, params=None, json_body=None):
+    """Call a fixed Google YouTube/Analytics/Reporting API URL with the user's token."""
+    token = google_access_token(session_id)
+    response = requests.request(
+        method.upper(),
+        url,
+        params=params or {},
+        json=json_body,
+        headers={"Authorization": "Bearer " + token, "Accept": "application/json"},
+        timeout=60,
+    )
+    if response.status_code == 204 or not response.content:
+        return {"ok": True}
+    try:
+        data = response.json()
+    except ValueError:
+        data = {"text": response.text[:2000]}
+    if response.status_code >= 400:
+        error = data.get("error", {}) if isinstance(data, dict) else {}
+        message = error.get("message") if isinstance(error, dict) else None
+        raise RuntimeError(message or ("Google API request failed with HTTP " + str(response.status_code)))
+    return data
+
+
 def current_session():
     session_id = CURRENT_MCP_SESSION.get()
     if not session_id:
         raise RuntimeError("Connect your Google/YouTube account in the ChatGPT authorization dialog first.")
     return session_id
 
-SECURITY_META = {"securitySchemes": [{"type": "oauth2", "scopes": ["youtube.readonly"]}]}
+SECURITY_META = {"securitySchemes": [{"type": "oauth2", "scopes": sorted(MCP_SCOPES)}]}
 
 
 def authentication_required_result():
+    scope_value = " ".join(sorted(MCP_SCOPES))
     challenge = (
         f'Bearer resource_metadata="{ISSUER}/.well-known/oauth-protected-resource", '
-        'scope="youtube.readonly", '
+        f'scope="{scope_value}", '
         'error="insufficient_scope", '
         'error_description="Connect your Google YouTube account to continue"'
     )
@@ -381,7 +407,7 @@ async def run_protocol_smoke_tests():
             raise RuntimeError("MCP tools/list failed: HTTP " + str(listed.status_code))
         listed_body = listed.json()
         tools = (listed_body.get("result") or {}).get("tools") or []
-        if len(tools) != 24:
+        if len(tools) != 37:
             raise RuntimeError("MCP protocol exposed " + str(len(tools)) + " tools instead of 24.")
         for item in tools:
             schemes = (item.get("_meta") or item.get("meta") or {}).get("securitySchemes") or []
@@ -637,7 +663,7 @@ async def run_protocol_smoke_tests():
             oauth_store.consume_mcp_auth_code = original_consume_auth_code
             oauth_store.delete_session = original_delete_session
 
-    print("OAuth/MCP protocol smoke tests passed: DCR, PKCE, Google callback, code exchange, one-time codes, refresh/revoke, Streamable HTTP, and all 24 authenticated MCP tools.")
+    print("OAuth/MCP protocol smoke tests passed: DCR, PKCE, Google callback, code exchange, one-time codes, refresh/revoke, Streamable HTTP, and all 37 authenticated MCP tools.")
 
 
 @asynccontextmanager
@@ -653,7 +679,7 @@ async def lifespan(_app):
     if MCP_RESOURCE != ISSUER + "/mcp":
         raise RuntimeError("MCP_RESOURCE_URL must be this service's canonical /mcp URL.")
     registered = mcp._tool_manager.list_tools()
-    if len(registered) != 24:
+    if len(registered) != 37:
         raise RuntimeError(f"Expected 24 MCP tools, registered {len(registered)}.")
     if any(not (tool.meta or {}).get("securitySchemes") for tool in registered):
         raise RuntimeError("One or more MCP tools are missing OAuth securitySchemes metadata.")
@@ -674,7 +700,7 @@ async def lifespan(_app):
     if missing:
         raise RuntimeError("Missing upstream helper assets: " + ", ".join(missing))
     oauth_store.ensure_schema()
-    print("OAuth startup checks passed: Google OAuth config, encrypted token storage, database, DCR, MCP OAuth metadata, and 24 protected tools (11 upstream skills).")
+    print("OAuth startup checks passed: Google OAuth config, encrypted token storage, database, DCR, expanded YouTube scopes, and 37 protected tools (11 upstream skills).")
     async with mcp.session_manager.run():
         await run_protocol_smoke_tests()
         yield
@@ -1175,6 +1201,263 @@ def list_youtube_video_comments(video_id: str, max_results: int = 30) -> dict:
         "maxResults": max(1, min(int(max_results), 100)),
         "order": "relevance", "textFormat": "plainText",
     })
+
+
+# Account-management, playlist, comments, Analytics and Reporting tools.
+# Google API mutations are only executed when an authenticated user invokes the tool.
+
+@mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
+def update_youtube_video_metadata(
+    video_id: str,
+    title: str = None,
+    description: str = None,
+    tags: list[str] = None,
+    category_id: str = None,
+) -> dict:
+    """Update the title, description, tags or category of one of the user's videos."""
+    if not video_id.strip():
+        raise ValueError("video_id is required")
+    sid = current_session()
+    found = yt_api(sid, "videos", {"part": "snippet", "id": video_id.strip(), "maxResults": 1}).get("items") or []
+    if not found:
+        raise ValueError("The video was not found or is not accessible to this account.")
+    snippet = dict(found[0].get("snippet") or {})
+    if title is not None:
+        if not title.strip() or len(title) > 100:
+            raise ValueError("title must contain 1 to 100 characters.")
+        snippet["title"] = title.strip()
+    if description is not None:
+        snippet["description"] = description
+    if tags is not None:
+        snippet["tags"] = tags
+    if category_id is not None:
+        snippet["categoryId"] = str(category_id)
+    if not snippet.get("title") or not snippet.get("categoryId"):
+        raise ValueError("YouTube requires the video's title and categoryId when updating its snippet.")
+    return google_api_request(
+        sid, "PUT", "https://www.googleapis.com/youtube/v3/videos",
+        params={"part": "snippet"}, json_body={"id": video_id.strip(), "snippet": snippet},
+    )
+
+
+@mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
+def set_youtube_video_privacy(video_id: str, privacy_status: str) -> dict:
+    """Set a video to public, unlisted or private while preserving its other status fields."""
+    if privacy_status not in {"public", "unlisted", "private"}:
+        raise ValueError("privacy_status must be public, unlisted or private.")
+    sid = current_session()
+    found = yt_api(sid, "videos", {"part": "snippet,status", "id": video_id.strip(), "maxResults": 1}).get("items") or []
+    if not found:
+        raise ValueError("The video was not found or is not accessible to this account.")
+    item = found[0]
+    status = dict(item.get("status") or {})
+    status["privacyStatus"] = privacy_status
+    body = {"id": video_id.strip(), "status": status}
+    if item.get("snippet"):
+        body["snippet"] = item["snippet"]
+        return google_api_request(
+            sid, "PUT", "https://www.googleapis.com/youtube/v3/videos",
+            params={"part": "snippet,status"}, json_body=body,
+        )
+    return google_api_request(
+        sid, "PUT", "https://www.googleapis.com/youtube/v3/videos",
+        params={"part": "status"}, json_body=body,
+    )
+
+
+@mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
+def post_youtube_comment(video_id: str, text: str) -> dict:
+    """Publish a top-level public comment on a YouTube video."""
+    if not video_id.strip() or not text.strip():
+        raise ValueError("video_id and text are required.")
+    return google_api_request(
+        current_session(), "POST", "https://www.googleapis.com/youtube/v3/commentThreads",
+        params={"part": "snippet"},
+        json_body={"snippet": {"videoId": video_id.strip(), "topLevelComment": {"snippet": {"textOriginal": text.strip()}}}},
+    )
+
+
+@mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
+def update_youtube_comment(comment_id: str, text: str) -> dict:
+    """Edit the text of a comment owned by the authenticated YouTube account."""
+    if not comment_id.strip() or not text.strip():
+        raise ValueError("comment_id and text are required.")
+    return google_api_request(
+        current_session(), "PUT", "https://www.googleapis.com/youtube/v3/comments",
+        params={"part": "snippet"},
+        json_body={"id": comment_id.strip(), "snippet": {"textOriginal": text.strip()}},
+    )
+
+
+@mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
+def delete_youtube_comment(comment_id: str) -> dict:
+    """Delete a comment owned by the authenticated YouTube account."""
+    if not comment_id.strip():
+        raise ValueError("comment_id is required.")
+    return google_api_request(
+        current_session(), "DELETE", "https://www.googleapis.com/youtube/v3/comments",
+        params={"id": comment_id.strip()},
+    )
+
+
+@mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
+def create_youtube_playlist(title: str, description: str = "", privacy_status: str = "private") -> dict:
+    """Create a YouTube playlist with a title, description and privacy setting."""
+    if not title.strip():
+        raise ValueError("title is required.")
+    if privacy_status not in {"public", "unlisted", "private"}:
+        raise ValueError("privacy_status must be public, unlisted or private.")
+    return google_api_request(
+        current_session(), "POST", "https://www.googleapis.com/youtube/v3/playlists",
+        params={"part": "snippet,status"},
+        json_body={"snippet": {"title": title.strip(), "description": description}, "status": {"privacyStatus": privacy_status}},
+    )
+
+
+@mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
+def update_youtube_playlist(
+    playlist_id: str,
+    title: str = None,
+    description: str = None,
+    privacy_status: str = None,
+) -> dict:
+    """Update the title, description or privacy of one of the user's playlists."""
+    if not playlist_id.strip():
+        raise ValueError("playlist_id is required.")
+    if privacy_status is not None and privacy_status not in {"public", "unlisted", "private"}:
+        raise ValueError("privacy_status must be public, unlisted or private.")
+    sid = current_session()
+    found = yt_api(sid, "playlists", {"part": "snippet,status", "id": playlist_id.strip(), "maxResults": 1}).get("items") or []
+    if not found:
+        raise ValueError("The playlist was not found or is not accessible to this account.")
+    item = found[0]
+    snippet = dict(item.get("snippet") or {})
+    status = dict(item.get("status") or {})
+    if title is not None:
+        if not title.strip():
+            raise ValueError("title cannot be empty.")
+        snippet["title"] = title.strip()
+    if description is not None:
+        snippet["description"] = description
+    if privacy_status is not None:
+        status["privacyStatus"] = privacy_status
+    return google_api_request(
+        sid, "PUT", "https://www.googleapis.com/youtube/v3/playlists",
+        params={"part": "snippet,status"},
+        json_body={"id": playlist_id.strip(), "snippet": snippet, "status": status},
+    )
+
+
+@mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
+def add_video_to_playlist(playlist_id: str, video_id: str, position: int = None) -> dict:
+    """Add a video to a playlist owned or managed by the authenticated account."""
+    if not playlist_id.strip() or not video_id.strip():
+        raise ValueError("playlist_id and video_id are required.")
+    snippet = {"playlistId": playlist_id.strip(), "resourceId": {"kind": "youtube#video", "videoId": video_id.strip()}}
+    if position is not None:
+        snippet["position"] = max(0, int(position))
+    return google_api_request(
+        current_session(), "POST", "https://www.googleapis.com/youtube/v3/playlistItems",
+        params={"part": "snippet"}, json_body={"snippet": snippet},
+    )
+
+
+@mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
+def remove_playlist_item(playlist_item_id: str) -> dict:
+    """Remove a playlist item from a playlist owned or managed by the authenticated account."""
+    if not playlist_item_id.strip():
+        raise ValueError("playlist_item_id is required.")
+    return google_api_request(
+        current_session(), "DELETE", "https://www.googleapis.com/youtube/v3/playlistItems",
+        params={"id": playlist_item_id.strip()},
+    )
+
+
+@mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
+def query_youtube_analytics(
+    start_date: str,
+    end_date: str,
+    metrics: str = "views,estimatedMinutesWatched,averageViewDuration,subscribersGained,subscribersLost",
+    dimensions: str = "",
+    filters: str = "",
+    sort: str = "",
+    max_results: int = 200,
+) -> dict:
+    """Query the authenticated channel's YouTube Analytics, including eligible revenue metrics."""
+    import datetime
+    try:
+        start = datetime.date.fromisoformat(start_date)
+        end = datetime.date.fromisoformat(end_date)
+    except ValueError:
+        raise ValueError("Dates must use YYYY-MM-DD.")
+    if end < start:
+        raise ValueError("end_date must be on or after start_date.")
+    if not metrics.strip():
+        raise ValueError("At least one Analytics metric is required.")
+    params = {
+        "ids": "channel==MINE",
+        "startDate": start.isoformat(),
+        "endDate": end.isoformat(),
+        "metrics": metrics.strip(),
+        "maxResults": max(1, min(int(max_results), 2000)),
+    }
+    for key, value in (("dimensions", dimensions), ("filters", filters), ("sort", sort)):
+        if value and value.strip():
+            params[key] = value.strip()
+    return google_api_request(
+        current_session(), "GET", "https://youtubeanalytics.googleapis.com/v2/reports", params=params,
+    )
+
+
+@mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
+def list_youtube_reporting_jobs(max_results: int = 50, page_token: str = "") -> dict:
+    """List the Reporting API jobs configured for the authenticated YouTube channel."""
+    params = {"pageSize": max(1, min(int(max_results), 50))}
+    if page_token:
+        params["pageToken"] = page_token
+    return google_api_request(
+        current_session(), "GET", "https://youtubereporting.googleapis.com/v1/jobs", params=params,
+    )
+
+
+@mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
+def create_youtube_reporting_job(report_type_id: str) -> dict:
+    """Schedule a YouTube Reporting API job for a supported report type."""
+    if not report_type_id.strip():
+        raise ValueError("report_type_id is required.")
+    return google_api_request(
+        current_session(), "POST", "https://youtubereporting.googleapis.com/v1/jobs",
+        json_body={"reportTypeId": report_type_id.strip()},
+    )
+
+
+@mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
+def list_youtube_reporting_reports(job_id: str, max_results: int = 50, page_token: str = "") -> dict:
+    """List available bulk reports generated by a YouTube Reporting API job."""
+    if not job_id.strip():
+        raise ValueError("job_id is required.")
+    params = {"pageSize": max(1, min(int(max_results), 50))}
+    if page_token:
+        params["pageToken"] = page_token
+    return google_api_request(
+        current_session(), "GET",
+        "https://youtubereporting.googleapis.com/v1/jobs/" + quote(job_id.strip(), safe="") + "/reports",
+        params=params,
+    )
+
 
 
 SKILLS = {
