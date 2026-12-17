@@ -560,16 +560,16 @@ async def run_protocol_smoke_tests():
             # YouTube API responses are stubbed only for this startup test; no real Google data is read.
             authenticated_headers = {**headers, "authorization": "Bearer " + access_token}
             srt = (
-                "1\\n00:00:00,000 --> 00:00:07,000\\nA clear opening introduces the main idea.\\n\\n"
-                "2\\n00:00:10,000 --> 00:00:17,000\\nThe first section explains the starting point.\\n\\n"
-                "3\\n00:00:20,000 --> 00:00:27,000\\nThe second section gives a practical example.\\n\\n"
-                "4\\n00:00:30,000 --> 00:00:37,000\\nThe third section compares the alternatives.\\n\\n"
-                "5\\n00:00:40,000 --> 00:00:47,000\\nThe fourth section shows the actual result.\\n\\n"
-                "6\\n00:00:50,000 --> 00:00:57,000\\nThe fifth section explains the useful lesson.\\n\\n"
-                "7\\n00:01:00,000 --> 00:01:07,000\\nThe final section summarizes the method.\\n\\n"
-                "8\\n00:01:10,000 --> 00:01:17,000\\nThe closing section gives the next step."
+                "1\n00:00:00,000 --> 00:00:07,000\nA clear opening introduces the main idea.\n\n"
+                "2\n00:00:10,000 --> 00:00:17,000\nThe first section explains the starting point.\n\n"
+                "3\n00:00:20,000 --> 00:00:27,000\nThe second section gives a practical example.\n\n"
+                "4\n00:00:30,000 --> 00:00:37,000\nThe third section compares the alternatives.\n\n"
+                "5\n00:00:40,000 --> 00:00:47,000\nThe fourth section shows the actual result.\n\n"
+                "6\n00:00:50,000 --> 00:00:57,000\nThe fifth section explains the useful lesson.\n\n"
+                "7\n00:01:00,000 --> 00:01:07,000\nThe final section summarizes the method.\n\n"
+                "8\n00:01:10,000 --> 00:01:17,000\nThe closing section gives the next step."
             )
-            retention_csv = "position,retention\\n0,100\\n10,92\\n20,86\\n30,80\\n40,75\\n50,70\\n60,65\\n70,60\\n"
+            retention_csv = "position,retention\n0,100\n10,92\n20,86\n30,80\n40,75\n50,70\n60,65\n70,60\n"
             viral_json = json.dumps([
                 {"channel": "Smoke channel", "title": "How to edit faster", "views": 100, "url": "https://example.invalid/1"},
                 {"channel": "Smoke channel", "title": "Why this workflow works", "views": 110, "url": "https://example.invalid/2"},
