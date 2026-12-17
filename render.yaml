@@ -5,7 +5,6 @@ services:
     plan: free
     region: singapore
     branch: public-multi-user-oauth
-    autoDeploy: true
     autoDeployTrigger: commit
     healthCheckPath: /healthz
     buildCommand: >-
