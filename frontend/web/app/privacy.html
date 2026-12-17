@@ -37,10 +37,11 @@
     <p>The website is delivered using Firebase Hosting. The MCP application is hosted separately by Render. Google and YouTube provide the authentication and APIs you choose to connect. These providers may process information as needed to deliver their infrastructure and services. We do not rent or sell your information. Information may also be disclosed where required by law or where necessary to protect users, the Service or the public.</p>
 
     <h2>5. Storage and security</h2>
-    <p>Authentication material used by the Agent is intended to be handled by the server-side application, not embedded in this public website or committed to its source repository. We use reasonable technical and organizational measures to protect information. No internet service can guarantee absolute security; do not share passwords, OAuth secrets or refresh tokens with anyone.</p>
+    <p>When you connect Google, the server receives the authorization response and stores the Google refresh token in encrypted form in its server-side persistent store. The token is not placed in the public website code or returned to the browser. The server uses it only to obtain short-lived access tokens for the Google and YouTube features you request. Access tokens are cached server-side for a limited period. OAuth client secrets and encryption keys are kept in the hosting environment, not in the public frontend repository.</p>
+    <p>We use reasonable technical and organizational measures to protect information. No internet service can guarantee absolute security. Do not share passwords, OAuth secrets, access tokens or refresh tokens with anyone.</p>
 
     <h2>6. Retention and deletion</h2>
-    <p>Information is processed for as long as needed to provide, secure and maintain the Service. Operational records may be retained for a reasonable period for reliability, troubleshooting and security. You may request deletion of information associated with your use by contacting support. Google access can also be revoked directly through your Google Account.</p>
+    <p>Encrypted Google refresh tokens are retained while the connected account is needed to provide the Service. You can revoke Google access in your Google Account permissions; this prevents future token refreshes. You may also request deletion of stored connection data by contacting support. Operational records may be retained for a reasonable period for reliability, troubleshooting and security.</p>
 
     <h2>7. Your choices</h2>
     <ul>
