@@ -1,0 +1,764 @@
+from __future__ import annotations
+
+import base64
+import csv
+import hashlib
+import hmac
+import html
+import ipaddress
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import urlencode, urlparse
+
+import requests
+from mcp.server.fastmcp import FastMCP
+from pydantic import AnyHttpUrl
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.routing import Route
+from mcp.server.auth.provider import (
+    AccessToken, AuthorizationCode, AuthorizationParams, RefreshToken,
+    OAuthAuthorizationServerProvider, construct_redirect_uri,
+)
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
+from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+
+ROOT = Path(__file__).resolve().parent
+SKILLS = ROOT / "skills"
+GOOGLE_AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_TOKEN = "https://oauth2.googleapis.com/token"
+YT_API = "https://www.googleapis.com/youtube/v3"
+YT_ANALYTICS = "https://youtubeanalytics.googleapis.com/v2/reports"
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "350")) * 1024 * 1024
+
+# These helpers must exist before the OAuth provider is instantiated below.
+def env(name: str) -> str:
+    return (os.getenv(name) or "").strip()
+
+
+def require_env(*names: str) -> None:
+    missing = [n for n in names if not env(n)]
+    if missing:
+        raise RuntimeError("Missing Render environment variable(s): " + ", ".join(missing))
+
+
+def public_base_url() -> str:
+    # Render injects RENDER_EXTERNAL_URL at runtime. PUBLIC_BASE_URL can override it
+    # when using a custom domain or local testing.
+    return (env("PUBLIC_BASE_URL") or env("RENDER_EXTERNAL_URL")).rstrip("/")
+
+
+class PersonalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, RefreshToken, AccessToken]):
+    """Single-owner OAuth provider for this personal MCP service.
+
+    Access tokens are stateless HMAC-signed tokens, so Render free-instance restarts do not
+    invalidate an already connected ChatGPT client. Short-lived authorization codes and DCR
+    client registrations remain in memory; reconnect after service resets if an OAuth handshake
+    was interrupted. Access tokens expire after one year; reconnect after expiry.
+    """
+    def __init__(self):
+        self.clients: dict[str, OAuthClientInformationFull] = {}
+        self.codes: dict[str, AuthorizationCode] = {}
+        self.pending: dict[str, dict[str, Any]] = {}
+        self.revoked: set[str] = set()
+        self.login_callback = public_base_url() + "/oauth/login/callback"
+
+    async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
+        return self.clients.get(client_id)
+
+    async def register_client(self, client_info: OAuthClientInformationFull):
+        if not client_info.client_id:
+            raise ValueError("Missing OAuth client_id")
+        self.clients[client_info.client_id] = client_info
+
+    async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
+        state = params.state or secrets.token_urlsafe(24)
+        self.pending[state] = {
+            "redirect_uri": str(params.redirect_uri),
+            "code_challenge": params.code_challenge,
+            "redirect_uri_provided_explicitly": bool(params.redirect_uri_provided_explicitly),
+            "client_id": client.client_id,
+            "resource": str(params.resource) if params.resource else None,
+            "scopes": list(params.scopes or ["ytagent"]),
+            "created": time.time(),
+        }
+        return self.login_callback.rsplit("/", 1)[0] + "?" + urlencode({"state": state})
+
+    async def get_login_page(self, state: str) -> HTMLResponse:
+        pending = self.pending.get(state)
+        if not pending or time.time() - pending["created"] > 600:
+            raise HTTPException(400, "Login state expired. Restart the ChatGPT connection flow.")
+        safe_state = html.escape(state, quote=True)
+        return HTMLResponse(f"""<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'>
+        <title>YouTube Agent sign-in</title><main style='font:16px system-ui;max-width:440px;margin:48px auto;padding:24px'>
+        <h2>Sign in to YouTube Agent</h2><p>Enter the private login credentials configured in your Render environment. This unlocks the MCP tools; it is separate from Google/YouTube linking.</p>
+        <form action='/oauth/login/callback' method='post'><input type='hidden' name='state' value='{safe_state}'>
+        <p><label>Username<br><input name='username' autocomplete='username' required style='width:100%;padding:12px'></label></p>
+        <p><label>Password<br><input type='password' name='password' autocomplete='current-password' required style='width:100%;padding:12px'></label></p>
+        <button style='padding:12px 20px'>Authorize YouTube Agent</button></form></main>""")
+
+    async def handle_login_callback(self, request: Request) -> Response:
+        form = await request.form()
+        username, password, state = form.get("username"), form.get("password"), form.get("state")
+        if not all(isinstance(x, str) and x for x in (username, password, state)):
+            raise HTTPException(400, "Missing login fields")
+        require_env("MCP_LOGIN_USERNAME", "MCP_LOGIN_PASSWORD", "APP_SECRET")
+        if not hmac.compare_digest(username, env("MCP_LOGIN_USERNAME")) or not hmac.compare_digest(password, env("MCP_LOGIN_PASSWORD")):
+            raise HTTPException(401, "Incorrect YouTube Agent login")
+        pending = self.pending.pop(state, None)
+        if not pending or time.time() - pending["created"] > 600:
+            raise HTTPException(400, "Login state expired. Restart the ChatGPT connection flow.")
+        code = "ytac_" + secrets.token_urlsafe(32)
+        auth_code = AuthorizationCode(
+            code=code, client_id=pending["client_id"], redirect_uri=AnyHttpUrl(pending["redirect_uri"]),
+            redirect_uri_provided_explicitly=pending["redirect_uri_provided_explicitly"],
+            expires_at=time.time() + 300, scopes=pending["scopes"],
+            code_challenge=pending["code_challenge"], resource=pending["resource"], subject="channel-owner",
+        )
+        self.codes[code] = auth_code
+        return RedirectResponse(construct_redirect_uri(pending["redirect_uri"], code=code, state=state), status_code=302)
+
+    async def load_authorization_code(self, client: OAuthClientInformationFull, authorization_code: str) -> AuthorizationCode | None:
+        item = self.codes.get(authorization_code)
+        if not item or item.expires_at < time.time() or item.client_id != client.client_id:
+            return None
+        return item
+
+    def _sign_access_token(self, claims: dict[str, Any]) -> str:
+        payload = base64.urlsafe_b64encode(json.dumps(claims, separators=(",", ":")).encode()).decode().rstrip("=")
+        signature = hmac.new(env("APP_SECRET").encode(), payload.encode(), hashlib.sha256).hexdigest()
+        return payload + "." + signature
+
+    def _decode_access_token(self, token: str) -> dict[str, Any] | None:
+        try:
+            payload, signature = token.split(".", 1)
+            expected = hmac.new(env("APP_SECRET").encode(), payload.encode(), hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(expected, signature): return None
+            claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+            if claims.get("exp", 0) <= time.time() or claims.get("jti") in self.revoked: return None
+            return claims
+        except Exception:
+            return None
+
+    async def exchange_authorization_code(self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode) -> OAuthToken:
+        stored = self.codes.pop(authorization_code.code, None)
+        if not stored or stored.expires_at < time.time() or not client.client_id:
+            raise ValueError("Invalid or expired authorization code")
+        expires = int(time.time()) + 31536000
+        token = self._sign_access_token({
+            "sub": "channel-owner", "client_id": client.client_id,
+            "scope": " ".join(stored.scopes), "exp": expires,
+            "resource": stored.resource, "jti": secrets.token_urlsafe(18),
+        })
+        return OAuthToken(access_token=token, token_type="Bearer", expires_in=31536000, scope=" ".join(stored.scopes))
+
+    async def load_access_token(self, token: str) -> AccessToken | None:
+        claims = self._decode_access_token(token)
+        if not claims: return None
+        return AccessToken(token=token, client_id=claims.get("client_id", "chatgpt"),
+            scopes=str(claims.get("scope", "")).split(), expires_at=int(claims["exp"]),
+            resource=claims.get("resource"), subject=claims.get("sub"), claims=claims)
+
+    async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:
+        return None
+
+    async def exchange_refresh_token(self, client: OAuthClientInformationFull, refresh_token: RefreshToken, scopes: list[str]) -> OAuthToken:
+        raise NotImplementedError("Refresh tokens are not used; reconnect after the one-year access token expires.")
+
+    async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
+        claims = self._decode_access_token(token.token)
+        if claims and claims.get("jti"):
+            self.revoked.add(claims["jti"])
+
+
+require_env("APP_SECRET", "MCP_LOGIN_USERNAME", "MCP_LOGIN_PASSWORD")
+if len(env("MCP_LOGIN_PASSWORD")) < 16:
+    raise RuntimeError("MCP_LOGIN_PASSWORD must be at least 16 characters.")
+base_url = public_base_url()
+if not base_url.startswith("https://"):
+    raise RuntimeError("PUBLIC_BASE_URL must use HTTPS.")
+issuer = AnyHttpUrl(base_url)
+oauth_provider = PersonalOAuthProvider()
+auth_settings = AuthSettings(
+    issuer_url=issuer,
+    resource_server_url=AnyHttpUrl(base_url + "/mcp"),
+    validate_token_resource=True,
+    client_registration_options=ClientRegistrationOptions(
+        enabled=True, valid_scopes=["ytagent"], default_scopes=["ytagent"],
+    ),
+    revocation_options=RevocationOptions(enabled=False),
+    required_scopes=["ytagent"],
+)
+
+mcp = FastMCP(
+    "YouTube Agent",
+    instructions=(
+        "You are connected to the YouTube Agent MCP server. Preserve and follow the original "
+        "eleven upstream skill guides: yt-audit, yt-chapters, yt-comment, yt-edit, yt-package, "
+        "yt-plan, yt-retention, yt-script, yt-seo, yt-shorts, and yt-viral. Use run_creator_skill "
+        "to load the exact original guide when applying a mode. Use the local scoring/lint/analysis "
+        "tools when applicable. Public research tools use the YouTube Data API key; channel and "
+        "analytics tools require a linked Google OAuth refresh token. Never invent metrics. "
+        "Never directly mutate the channel from an MCP tool. For comments, metadata edits, and uploads, "
+        "call the prepare_* tool to create a one-time approval link. The human owner must open that "
+        "link in a browser and click the final confirmation button; only the web approval route executes "
+        "the write. Draft first and never imply an action succeeded before the approval page confirms it."
+    ),
+    stateless_http=True,
+    json_response=True,
+    auth_server_provider=oauth_provider,
+    auth=auth_settings,
+)
+
+# ---------- configuration and Google OAuth ----------
+def signed_state(timestamp: int, nonce: str) -> str:
+    message = f"{timestamp}.{nonce}"
+    signature = hmac.new(env("APP_SECRET").encode(), message.encode(), hashlib.sha256).hexdigest()
+    return f"{message}.{signature}"
+
+
+def valid_state(state: str) -> bool:
+    try:
+        ts, nonce, signature = state.split(".", 2)
+        if abs(int(time.time()) - int(ts)) > 600:
+            return False
+        expected = hmac.new(env("APP_SECRET").encode(), f"{ts}.{nonce}".encode(), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, signature)
+    except Exception:
+        return False
+
+
+def get_redirect_uri() -> str:
+    configured = env("GOOGLE_REDIRECT_URI")
+    if configured:
+        return configured
+    base = public_base_url()
+    return base + "/oauth/youtube/callback" if base else ""
+
+
+REQUIRED_SKILLS = [
+    "yt-audit", "yt-chapters", "yt-comment", "yt-edit", "yt-package", "yt-plan",
+    "yt-retention", "yt-script", "yt-seo", "yt-shorts", "yt-viral",
+]
+REQUIRED_HELPERS = [
+    "skills/yt-script/hookscore.py", "skills/yt-package/title.py",
+    "skills/yt-edit/deadair.py", "skills/yt-chapters/chapters.py",
+    "skills/yt-retention/retention.py", "skills/yt-viral/swipe.py",
+]
+
+
+async def health(_: Request):
+    installed = [name for name in REQUIRED_SKILLS if (SKILLS / name / "SKILL.md").is_file()]
+    missing_helpers = [name for name in REQUIRED_HELPERS if not (ROOT / name).is_file()]
+    complete = len(installed) == len(REQUIRED_SKILLS) and not missing_helpers
+    return JSONResponse({
+        "ok": True, "service": "youtube-agent-mcp", "mcp": "/mcp",
+        "upstream_skills_installed": complete,
+        "installed_skill_count": len(installed), "required_skill_count": len(REQUIRED_SKILLS),
+        "installed_skills": installed, "missing_helpers": missing_helpers,
+    })
+
+
+async def oauth_start(request: Request):
+    try:
+        require_env("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "APP_SECRET")
+        redirect_uri = get_redirect_uri()
+        if not redirect_uri:
+            raise RuntimeError("Set PUBLIC_BASE_URL or GOOGLE_REDIRECT_URI in Render.")
+        state = signed_state(int(time.time()), secrets.token_urlsafe(20))
+        scopes = [
+            "https://www.googleapis.com/auth/youtube.readonly",
+            "https://www.googleapis.com/auth/yt-analytics.readonly",
+            "https://www.googleapis.com/auth/youtube.force-ssl",
+            "https://www.googleapis.com/auth/youtube.upload",
+        ]
+        params = {
+            "client_id": env("GOOGLE_CLIENT_ID"), "redirect_uri": redirect_uri,
+            "response_type": "code", "scope": " ".join(scopes), "access_type": "offline",
+            "prompt": "consent", "include_granted_scopes": "true", "state": state,
+        }
+        response = RedirectResponse(GOOGLE_AUTH + "?" + urlencode(params), status_code=302)
+        response.set_cookie("yt_oauth_state", state, max_age=600, httponly=True, secure=True, samesite="lax")
+        return response
+    except Exception as exc:
+        return HTMLResponse(f"<h2>YouTube connection setup error</h2><pre>{html.escape(str(exc))}</pre>", status_code=500)
+
+
+async def oauth_callback(request: Request):
+    state = request.query_params.get("state", "")
+    cookie_state = request.cookies.get("yt_oauth_state", "")
+    if not cookie_state or not hmac.compare_digest(state, cookie_state) or not valid_state(state):
+        return HTMLResponse("<h2>OAuth state check failed</h2><p>Restart from /oauth/youtube/start.</p>", status_code=400)
+    if request.query_params.get("error"):
+        return HTMLResponse("<h2>Google authorization was not completed.</h2><p>You can close this page.</p>", status_code=400)
+    code = request.query_params.get("code", "")
+    try:
+        require_env("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET")
+        response = requests.post(GOOGLE_TOKEN, data={
+            "code": code, "client_id": env("GOOGLE_CLIENT_ID"), "client_secret": env("GOOGLE_CLIENT_SECRET"),
+            "redirect_uri": get_redirect_uri(), "grant_type": "authorization_code",
+        }, timeout=30)
+        response.raise_for_status()
+        tokens = response.json()
+        refresh = tokens.get("refresh_token")
+        if not refresh:
+            raise RuntimeError("Google did not return a refresh token. Remove app access from your Google account, then reconnect and approve again.")
+        safe_token = html.escape(refresh)
+        body = f"""<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'><title>YouTube connected</title>
+        <main style='font:16px system-ui;max-width:760px;margin:40px auto;padding:20px'>
+        <h1>YouTube OAuth completed</h1><p>Copy the refresh token below into Render → your service → Environment as <b>YOUTUBE_REFRESH_TOKEN</b>. Treat it like a password. Do not paste it into ChatGPT or share it.</p>
+        <textarea readonly style='width:100%;height:120px;word-break:break-all'>{safe_token}</textarea>
+        <p>Then save the Render environment variable and redeploy. This page does not store the token.</p>
+        </main>"""
+        result = HTMLResponse(body)
+        result.delete_cookie("yt_oauth_state")
+        return result
+    except Exception as exc:
+        return HTMLResponse(f"<h2>Token exchange failed</h2><pre>{html.escape(str(exc))}</pre>", status_code=500)
+
+
+# ---------- YouTube API helpers ----------
+_token_cache: dict[str, Any] = {"access_token": None, "expires_at": 0}
+
+
+def google_access_token() -> str:
+    require_env("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "YOUTUBE_REFRESH_TOKEN")
+    if _token_cache["access_token"] and time.time() < _token_cache["expires_at"] - 60:
+        return str(_token_cache["access_token"])
+    r = requests.post(GOOGLE_TOKEN, data={
+        "client_id": env("GOOGLE_CLIENT_ID"), "client_secret": env("GOOGLE_CLIENT_SECRET"),
+        "refresh_token": env("YOUTUBE_REFRESH_TOKEN"), "grant_type": "refresh_token",
+    }, timeout=30)
+    r.raise_for_status()
+    payload = r.json()
+    _token_cache["access_token"] = payload["access_token"]
+    _token_cache["expires_at"] = time.time() + int(payload.get("expires_in", 3600))
+    return str(payload["access_token"])
+
+
+def api_call(path: str, params: Optional[dict] = None, method: str = "GET", body: Optional[dict] = None, authenticated: bool = True):
+    headers = {"Accept": "application/json"}
+    p = dict(params or {})
+    if authenticated:
+        headers["Authorization"] = "Bearer " + google_access_token()
+    else:
+        require_env("YOUTUBE_API_KEY")
+        p["key"] = env("YOUTUBE_API_KEY")
+    r = requests.request(method, f"{YT_API}/{path.lstrip('/')}", params=p, json=body, headers=headers, timeout=45)
+    if r.status_code >= 400:
+        try: detail = r.json()
+        except Exception: detail = r.text[:1000]
+        raise RuntimeError(f"YouTube API {r.status_code}: {detail}")
+    return r.json() if r.content else {}
+
+
+def analytics_call(params: dict):
+    headers = {"Authorization": "Bearer " + google_access_token(), "Accept": "application/json"}
+    r = requests.get(YT_ANALYTICS, params=params, headers=headers, timeout=45)
+    if r.status_code >= 400:
+        try: detail = r.json()
+        except Exception: detail = r.text[:1000]
+        raise RuntimeError(f"YouTube Analytics API {r.status_code}: {detail}")
+    return r.json()
+
+
+# Write actions are staged by MCP and executed only after an owner opens a one-time browser
+# approval page and submits its confirmation form. Tokens expire after 15 minutes and are
+# single-use. This state is intentionally in memory: a Render restart invalidates old links.
+_PENDING_APPROVALS: dict[str, dict[str, Any]] = {}
+
+
+def prepare_approval(action: str, payload: dict[str, Any], preview: dict[str, Any]) -> dict[str, Any]:
+    token = secrets.token_urlsafe(32)
+    _PENDING_APPROVALS[token] = {
+        "action": action, "payload": payload, "preview": preview,
+        "expires_at": time.time() + 900,
+    }
+    url = public_base_url() + "/approve/" + token
+    return {
+        "status": "awaiting_manual_owner_approval",
+        "approval_url": url,
+        "expires_in_minutes": 15,
+        "preview": preview,
+        "instruction": "Open approval_url yourself and review the full action. Nothing has changed on YouTube yet. The action runs only after you press the confirm button on that page.",
+    }
+
+
+def date_range(start_date: str, end_date: str) -> None:
+    date.fromisoformat(start_date); date.fromisoformat(end_date)
+    if start_date > end_date:
+        raise ValueError("start_date must not be after end_date")
+
+
+def skill_text(skill_name: str) -> str:
+    if not re.fullmatch(r"yt-[a-z-]+", skill_name):
+        raise ValueError("Use one of the 11 yt-* skill names.")
+    path = SKILLS / skill_name / "SKILL.md"
+    if not path.exists():
+        raise RuntimeError("Original upstream skills are not installed yet. Check Render build logs.")
+    return path.read_text(encoding="utf-8")
+
+
+# ---------- skill modes and original Python tools ----------
+@mcp.tool()
+def list_creator_skills() -> dict:
+    """List the 11 original YouTube Agent skill modes and their original descriptions."""
+    names = REQUIRED_SKILLS
+    found = []
+    for name in names:
+        p = SKILLS / name / "SKILL.md"
+        found.append({"name": name, "installed": p.exists(), "description": (p.read_text(encoding="utf-8")[:1200] if p.exists() else "Not installed; inspect Render build log.")})
+    return {"source": "https://github.com/Jakeschincariol/youtube-agent-skill", "pinned_commit": "a2feb2104981a375ffd4f87ee04f4f5344ac43c6", "skills": found}
+
+
+@mcp.tool()
+def run_creator_skill(skill_name: str, brief: str, voice_profile: str = "") -> str:
+    """Load an exact original skill guide. Use the guide to create the requested draft; no upload occurs."""
+    guide = skill_text(skill_name)
+    voice = voice_profile.strip() or "No custom voice profile supplied. Ask for examples only when the task truly requires voice matching."
+    return f"ORIGINAL UPSTREAM SKILL GUIDE\n\n{guide}\n\nCREATOR VOICE PROFILE\n{voice}\n\nUSER BRIEF\n{brief}\n\nApply this workflow in the assistant response. Do not invent metrics. Draft only; do not publish."
+
+
+def run_original_script(rel_path: str, args: list[str], input_text: Optional[str] = None) -> str:
+    path = ROOT / rel_path
+    if not path.exists():
+        raise RuntimeError(f"Upstream utility missing: {rel_path}")
+    with tempfile.TemporaryDirectory(prefix="ytagent-") as td:
+        cmd_args = list(args)
+        if input_text is not None:
+            suffix = ".csv" if "retention" in rel_path else (".json" if "swipe" in rel_path else ".srt")
+            source = Path(td) / ("input" + suffix)
+            source.write_text(input_text, encoding="utf-8")
+            cmd_args.insert(0, str(source))
+        p = subprocess.run([sys.executable, str(path), *cmd_args], capture_output=True, text=True, timeout=30, cwd=str(path.parent))
+        if p.returncode != 0:
+            raise ValueError((p.stderr or p.stdout or "Utility failed").strip()[-2500:])
+        return p.stdout.strip()
+
+
+@mcp.tool()
+def score_youtube_hook(hook: str) -> str:
+    """Run the upstream hookscore.py heuristic on one hook. This is not a view predictor."""
+    return run_original_script("skills/yt-script/hookscore.py", ["--hook", hook])
+
+
+@mcp.tool()
+def lint_title_thumbnail(title: str, thumbnail_text: str = "") -> str:
+    """Run the upstream title/thumbnail pairing linter, including mobile and desktop truncation checks."""
+    args = ["--title", title]
+    if thumbnail_text: args += ["--thumb", thumbnail_text]
+    return run_original_script("skills/yt-package/title.py", args)
+
+
+@mcp.tool()
+def make_edit_decision_list(transcript_srt_vtt_or_whisper_json: str, dead_air_floor_seconds: float = 0.45) -> str:
+    """Run upstream deadair.py on timestamped SRT, VTT, or Whisper JSON. It does not modify video files."""
+    return run_original_script("skills/yt-edit/deadair.py", ["--floor", str(dead_air_floor_seconds)], transcript_srt_vtt_or_whisper_json)
+
+
+@mcp.tool()
+def draft_video_chapters(transcript_srt_vtt_or_whisper_json: str, target_chapters: int = 7) -> str:
+    """Run upstream chapters.py and validate YouTube's 00:00, 3+ chapters, and 10-second minimum rules."""
+    return run_original_script("skills/yt-chapters/chapters.py", ["--target", str(target_chapters)], transcript_srt_vtt_or_whisper_json)
+
+
+@mcp.tool()
+def analyze_retention_export(retention_csv: str, duration_seconds: Optional[int] = None, transcript_srt: str = "") -> str:
+    """Run upstream retention.py on a YouTube Studio CSV export; optionally align drops to transcript text."""
+    args: list[str] = []
+    if duration_seconds is not None: args += ["--duration", str(duration_seconds)]
+    with tempfile.TemporaryDirectory(prefix="ytret-", dir=None) as td:
+        csv_path = Path(td) / "retention.csv"; csv_path.write_text(retention_csv, encoding="utf-8")
+        args.insert(0, str(csv_path))
+        if transcript_srt:
+            tr_path = Path(td) / "transcript.srt"; tr_path.write_text(transcript_srt, encoding="utf-8")
+            args += ["--transcript", str(tr_path)]
+        p = subprocess.run([sys.executable, str(ROOT / "skills/yt-retention/retention.py"), *args], capture_output=True, text=True, timeout=30)
+        if p.returncode: raise ValueError((p.stderr or p.stdout)[-2500:])
+        return p.stdout.strip()
+
+
+@mcp.tool()
+def rank_niche_outliers(collected_videos_json: str, minimum_channel_multiple: float = 1.5) -> str:
+    """Run upstream swipe.py on user-collected public video listings; requires 4+ videos per channel."""
+    with tempfile.TemporaryDirectory(prefix="ytviral-") as td:
+        source = Path(td) / "collected.json"; source.write_text(collected_videos_json, encoding="utf-8")
+        p = subprocess.run([sys.executable, str(ROOT / "skills/yt-viral/swipe.py"), str(source), "--min", str(minimum_channel_multiple)], capture_output=True, text=True, timeout=30)
+        if p.returncode: raise ValueError((p.stderr or p.stdout)[-2500:])
+        return p.stdout.strip()
+
+
+# ---------- public YouTube discovery/research ----------
+@mcp.tool()
+def search_youtube_videos(query: str, max_results: int = 10, order: str = "relevance", published_after: str = "", region_code: str = "") -> dict:
+    """Search public YouTube listings. Needs YOUTUBE_API_KEY; use public data only, never scrape or log in."""
+    n = max(1, min(int(max_results), 25))
+    params: dict[str, Any] = {"part": "snippet", "q": query, "type": "video", "maxResults": n, "order": order}
+    if published_after: params["publishedAfter"] = published_after
+    if region_code: params["regionCode"] = region_code.upper()
+    result = api_call("search", params, authenticated=False)
+    ids = [x.get("id", {}).get("videoId") for x in result.get("items", []) if x.get("id", {}).get("videoId")]
+    stats = api_call("videos", {"part": "statistics,contentDetails,snippet", "id": ",".join(ids)}, authenticated=False) if ids else {"items": []}
+    return {"videos": stats.get("items", []), "result_count": len(ids), "note": "Public listings only. View counts are a snapshot and can change."}
+
+
+@mcp.tool()
+def get_public_video_details(video_id: str) -> dict:
+    """Retrieve public video title, channel, duration, views, likes, and comment counts. Needs YOUTUBE_API_KEY."""
+    return api_call("videos", {"part": "snippet,statistics,contentDetails,status", "id": video_id}, authenticated=False)
+
+
+@mcp.tool()
+def get_public_channel_details(channel_id: str = "", handle: str = "") -> dict:
+    """Retrieve public channel details by channel ID or @handle. Needs YOUTUBE_API_KEY."""
+    if not channel_id and not handle: raise ValueError("Provide channel_id or handle.")
+    params: dict[str, Any] = {"part": "snippet,statistics,contentDetails"}
+    if channel_id: params["id"] = channel_id
+    else: params["forHandle"] = handle.lstrip("@")
+    return api_call("channels", params, authenticated=False)
+
+
+@mcp.tool()
+def get_public_channel_recent_videos(channel_id: str, max_results: int = 20) -> dict:
+    """Fetch recent public uploads for a channel using its uploads playlist. Needs YOUTUBE_API_KEY."""
+    c = api_call("channels", {"part": "contentDetails", "id": channel_id}, authenticated=False).get("items", [])
+    if not c: raise ValueError("Channel not found.")
+    playlist = c[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+    rows = api_call("playlistItems", {"part": "snippet,contentDetails", "playlistId": playlist, "maxResults": max(1, min(max_results, 50))}, authenticated=False)
+    ids = [x.get("contentDetails", {}).get("videoId") for x in rows.get("items", [])]
+    return api_call("videos", {"part": "snippet,statistics,contentDetails", "id": ",".join(ids)}, authenticated=False) if ids else {"items": []}
+
+
+# ---------- authenticated channel, analytics and comments ----------
+@mcp.tool()
+def get_my_youtube_channel() -> dict:
+    """Read the OAuth-connected YouTube channel. Requires YOUTUBE_REFRESH_TOKEN."""
+    return api_call("channels", {"part": "snippet,statistics,contentDetails", "mine": "true"})
+
+
+@mcp.tool()
+def get_my_recent_youtube_videos(max_results: int = 20) -> dict:
+    """Read recent uploads from the authenticated channel. Requires YOUTUBE_REFRESH_TOKEN."""
+    c = api_call("channels", {"part": "contentDetails", "mine": "true"}).get("items", [])
+    if not c: raise ValueError("No YouTube channel returned for this Google account.")
+    playlist = c[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+    rows = api_call("playlistItems", {"part": "snippet,contentDetails", "playlistId": playlist, "maxResults": max(1, min(max_results, 50))})
+    ids = [x.get("contentDetails", {}).get("videoId") for x in rows.get("items", [])]
+    return api_call("videos", {"part": "snippet,statistics,contentDetails,status", "id": ",".join(ids)}) if ids else {"items": []}
+
+
+@mcp.tool()
+def get_my_channel_analytics(start_date: str, end_date: str) -> dict:
+    """Read channel-level YouTube Analytics totals by day. Dates must be YYYY-MM-DD."""
+    date_range(start_date, end_date)
+    return analytics_call({"ids": "channel==MINE", "startDate": start_date, "endDate": end_date,
+        "metrics": "views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,subscribersGained,subscribersLost",
+        "dimensions": "day", "sort": "day"})
+
+
+@mcp.tool()
+def get_video_analytics(video_id: str, start_date: str, end_date: str) -> dict:
+    """Read video-level views, watch time, average duration/percentage, and subscriber changes."""
+    date_range(start_date, end_date)
+    return analytics_call({"ids": "channel==MINE", "startDate": start_date, "endDate": end_date,
+        "metrics": "views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,likes,comments,shares,subscribersGained",
+        "filters": f"video=={video_id}", "dimensions": "day", "sort": "day"})
+
+
+@mcp.tool()
+def get_video_audience_retention(video_id: str, start_date: str, end_date: str) -> dict:
+    """Fetch YouTube's audienceWatchRatio and relativeRetentionPerformance by elapsed-video-time ratio."""
+    date_range(start_date, end_date)
+    return analytics_call({"ids": "channel==MINE", "startDate": start_date, "endDate": end_date,
+        "metrics": "audienceWatchRatio,relativeRetentionPerformance", "filters": f"video=={video_id}",
+        "dimensions": "elapsedVideoTimeRatio", "sort": "elapsedVideoTimeRatio"})
+
+
+@mcp.tool()
+def list_video_comments(video_id: str, max_results: int = 30) -> dict:
+    """Read recent public comments on an owned video. Requires YouTube OAuth."""
+    return api_call("commentThreads", {"part": "snippet,replies", "videoId": video_id, "maxResults": max(1, min(max_results, 100)), "order": "time", "textFormat": "plainText"})
+
+
+@mcp.tool()
+def prepare_youtube_comment_reply(parent_comment_id: str, reply_text: str) -> dict:
+    """Prepare a YouTube comment reply. Returns a one-time browser approval link; does not post yet."""
+    text = reply_text.strip()
+    if not text or len(text) > 10000:
+        raise ValueError("Reply text must be 1–10,000 characters.")
+    return prepare_approval("comment_reply", {
+        "parent_comment_id": parent_comment_id, "reply_text": text,
+    }, {"action": "Post a reply to a YouTube comment", "parent_comment_id": parent_comment_id,
+        "reply_text": text})
+
+
+@mcp.tool()
+def prepare_my_video_metadata_update(video_id: str, title: str = "", description: str = "", tags: Optional[list[str]] = None,
+                                     category_id: str = "", privacy_status: str = "") -> dict:
+    """Prepare a video metadata/privacy edit. Returns a one-time browser approval link; does not edit yet."""
+    existing = api_call("videos", {"part": "snippet,status", "id": video_id}).get("items", [])
+    if not existing:
+        raise ValueError("Video not found or not owned by this channel.")
+    old = existing[0]
+    old_snippet = old.get("snippet", {})
+    snippet = {
+        "title": title or old_snippet.get("title", ""),
+        "description": description if description else old_snippet.get("description", ""),
+        "categoryId": category_id or old_snippet.get("categoryId", "22"),
+        "tags": tags if tags is not None else old_snippet.get("tags", []),
+    }
+    old_status = old.get("status", {})
+    status = {"privacyStatus": old_status.get("privacyStatus", "private"),
+              "selfDeclaredMadeForKids": bool(old_status.get("selfDeclaredMadeForKids", False))}
+    if privacy_status:
+        if privacy_status not in {"private", "unlisted", "public"}:
+            raise ValueError("privacy_status must be private, unlisted, or public")
+        status["privacyStatus"] = privacy_status
+    body = {"id": video_id, "snippet": snippet, "status": status}
+    preview = {
+        "action": "Update YouTube video metadata",
+        "video_id": video_id,
+        "old_title": old_snippet.get("title", ""), "new_title": snippet["title"],
+        "new_description": snippet["description"], "new_tags": snippet["tags"],
+        "old_privacy_status": old_status.get("privacyStatus", "unknown"),
+        "new_privacy_status": status["privacyStatus"],
+    }
+    return prepare_approval("video_metadata", {"body": body, "video_id": video_id}, preview)
+
+
+def perform_youtube_upload(payload: dict[str, Any]) -> dict:
+    video_url = payload["video_url"]
+    validate_public_https_url(video_url)
+    with requests.get(video_url, stream=True, timeout=60, allow_redirects=False) as download:
+        download.raise_for_status()
+        length = int(download.headers.get("Content-Length", "0") or 0)
+        if length and length > MAX_UPLOAD_BYTES:
+            raise ValueError(f"Video exceeds the configured {MAX_UPLOAD_BYTES // (1024*1024)} MB upload limit.")
+        content_type = download.headers.get("Content-Type", "video/mp4").split(";")[0]
+        if not content_type.startswith("video/"):
+            raise ValueError("The URL did not return a video content type.")
+        with tempfile.NamedTemporaryFile(prefix="yt-upload-", suffix=".video", delete=True) as tmp:
+            total = 0
+            for chunk in download.iter_content(chunk_size=1024*1024):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    raise ValueError(f"Video exceeded the {MAX_UPLOAD_BYTES // (1024*1024)} MB upload limit while downloading.")
+                tmp.write(chunk)
+            tmp.flush(); tmp.seek(0)
+            metadata = {"snippet": {"title": payload["title"], "description": payload["description"],
+                                    "categoryId": payload["category_id"], "tags": payload["tags"]},
+                        "status": {"privacyStatus": payload["privacy_status"], "selfDeclaredMadeForKids": False}}
+            headers = {"Authorization": "Bearer " + google_access_token(), "Content-Type": "application/json",
+                       "X-Upload-Content-Type": content_type, "X-Upload-Content-Length": str(total)}
+            init = requests.post("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
+                                 headers=headers, json=metadata, timeout=45)
+            if init.status_code >= 400:
+                raise RuntimeError(f"YouTube upload initialization failed: {init.text[:1200]}")
+            upload_url = init.headers.get("Location")
+            if not upload_url:
+                raise RuntimeError("YouTube did not return a resumable upload URL.")
+            put = requests.put(upload_url, data=tmp, headers={"Content-Type": content_type, "Content-Length": str(total)}, timeout=600)
+            if put.status_code >= 400:
+                raise RuntimeError(f"YouTube upload failed: {put.text[:1200]}")
+            uploaded = put.json()
+            return {"uploaded": True, "video_id": uploaded.get("id"),
+                    "title": uploaded.get("snippet", {}).get("title"),
+                    "privacy_status": payload["privacy_status"],
+                    "note": "The upload was submitted to YouTube. Check processing status in YouTube Studio."}
+
+
+@mcp.tool()
+def prepare_youtube_video_upload(video_url: str, title: str, description: str = "", tags: Optional[list[str]] = None,
+                                 category_id: str = "22", privacy_status: str = "private") -> dict:
+    """Prepare a video upload from a direct public HTTPS file URL. Returns a browser approval link; nothing uploads yet. Private by default; max 350 MB on Free Render."""
+    if privacy_status not in {"private", "unlisted", "public"}:
+        raise ValueError("privacy_status must be private, unlisted, or public")
+    if not title.strip():
+        raise ValueError("Video title is required.")
+    validate_public_https_url(video_url)
+    payload = {"video_url": video_url, "title": title.strip(), "description": description,
+               "tags": tags or [], "category_id": category_id, "privacy_status": privacy_status}
+    host = urlparse(video_url).hostname or "unknown host"
+    preview = {"action": "Upload a video to YouTube", "source_host": host, "title": payload["title"],
+               "description": description, "tags": tags or [], "privacy_status": privacy_status,
+               "max_upload_mb": MAX_UPLOAD_BYTES // (1024*1024)}
+    return prepare_approval("video_upload", payload, preview)
+
+
+# ---------- ASGI app ----------
+app = mcp.streamable_http_app()
+
+async def mcp_oauth_login(request: Request):
+    return await oauth_provider.get_login_page(request.query_params.get("state", ""))
+
+async def mcp_oauth_login_callback(request: Request):
+    return await oauth_provider.handle_login_callback(request)
+
+
+def render_approval_page(token: str, record: dict[str, Any], message: str = "") -> HTMLResponse:
+    preview = html.escape(json.dumps(record["preview"], indent=2, ensure_ascii=False))
+    safe_token = html.escape(token, quote=True)
+    body = f"""<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'>
+    <title>Approve YouTube action</title><main style='font:16px system-ui;max-width:760px;margin:36px auto;padding:20px'>
+    <h1>Review YouTube action</h1><p>This page is the final approval gate. Nothing has happened yet.</p>
+    <pre style='white-space:pre-wrap;overflow-wrap:anywhere;background:#f2f2f2;color:#111;padding:16px;border-radius:8px'>{preview}</pre>
+    <p>{html.escape(message)}</p><form method='post' action='/approve/{safe_token}'>
+    <button style='padding:14px 20px;font-size:16px;background:#b91c1c;color:white;border:0;border-radius:8px'>Confirm and execute this YouTube action</button>
+    </form><p>Approval link expires in 15 minutes and can be used only once. Close this page to cancel.</p></main>"""
+    response = HTMLResponse(body)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+async def approve_action(request: Request):
+    token = request.path_params.get("token", "")
+    record = _PENDING_APPROVALS.get(token)
+    if not record or record["expires_at"] < time.time():
+        _PENDING_APPROVALS.pop(token, None)
+        return HTMLResponse("<h2>Approval link expired or already used.</h2><p>Prepare the action again in ChatGPT.</p>", status_code=410)
+    if request.method == "GET":
+        return render_approval_page(token, record)
+    # Consume before executing so retries or concurrent clicks cannot duplicate a write.
+    record = _PENDING_APPROVALS.pop(token, None)
+    if not record:
+        return HTMLResponse("<h2>Approval link already used.</h2>", status_code=410)
+    try:
+        payload = record["payload"]
+        if record["action"] == "comment_reply":
+            result = api_call("comments", {"part": "snippet"}, method="POST",
+                body={"snippet": {"parentId": payload["parent_comment_id"], "textOriginal": payload["reply_text"]}})
+            summary = {"posted": True, "comment_id": result.get("id"), "text": payload["reply_text"]}
+        elif record["action"] == "video_metadata":
+            result = api_call("videos", {"part": "snippet,status"}, method="PUT", body=payload["body"])
+            summary = {"updated": True, "video_id": payload["video_id"],
+                       "title": result.get("snippet", {}).get("title"),
+                       "privacy_status": result.get("status", {}).get("privacyStatus")}
+        elif record["action"] == "video_upload":
+            summary = perform_youtube_upload(payload)
+        else:
+            raise ValueError("Unknown approval action.")
+        output = html.escape(json.dumps(summary, indent=2, ensure_ascii=False))
+        return HTMLResponse(f"<main style='font:16px system-ui;max-width:760px;margin:36px auto;padding:20px'><h1>Action submitted</h1><pre style='white-space:pre-wrap;overflow-wrap:anywhere'>{output}</pre><p>Check YouTube Studio for processing or final visibility.</p></main>")
+    except Exception as exc:
+        return HTMLResponse(f"<main style='font:16px system-ui;max-width:760px;margin:36px auto;padding:20px'><h1>Action failed</h1><pre>{html.escape(str(exc))}</pre><p>The approval was consumed to prevent duplicate writes. Prepare it again after correcting the issue.</p></main>", status_code=500)
+
+app.router.routes.insert(0, Route("/healthz", health, methods=["GET"]))
+app.router.routes.insert(1, Route("/oauth/login", mcp_oauth_login, methods=["GET"]))
+app.router.routes.insert(2, Route("/oauth/login/callback", mcp_oauth_login_callback, methods=["POST"]))
+app.router.routes.insert(3, Route("/approve/{token}", approve_action, methods=["GET", "POST"]))
+app.router.routes.insert(4, Route("/oauth/youtube/start", oauth_start, methods=["GET"]))
+app.router.routes.insert(5, Route("/oauth/youtube/callback", oauth_callback, methods=["GET"]))
