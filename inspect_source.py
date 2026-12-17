@@ -1,7 +1,7 @@
 from pathlib import Path
 import re
 
-src = Path("/tmp/ytbundle/youtube-agent-mcp/app.py").read_text(encoding="utf-8")
+src = Path("youtube-agent-mcp/app.py").read_text(encoding="utf-8")
 lines = src.splitlines()
 print("APP_SOURCE_LINES", len(lines), "APP_SOURCE_CHARS", len(src), flush=True)
 print("\\n=== DEFINITIONS AND ROUTES ===", flush=True)
