@@ -353,7 +353,7 @@ def youtube_callback(code: str = "", state: str = "", error: str = ""):
     if state_data and state_data.get("mode") == "chatgpt":
         auth = state_data.get("authorization") or {}
         target = auth.get("redirect_uri") or ""
-        params = {"state": auth.get("state") or ""}
+        params = {"state": auth.get("state") or "", "iss": ISSUER}
         if error:
             params.update({"error": "access_denied", "error_description": "Google authorization was not completed."})
             return RedirectResponse(target + "?" + urlencode(params), status_code=303)
@@ -373,7 +373,7 @@ def youtube_callback(code: str = "", state: str = "", error: str = ""):
                 auth["scope"],
                 auth["resource"],
             )
-            params = {"code": one_time_code}
+            params = {"code": one_time_code, "iss": ISSUER}
             if auth.get("state"):
                 params["state"] = auth["state"]
             return RedirectResponse(target + ("&" if "?" in target else "?") + urlencode(params), status_code=303)
@@ -460,6 +460,7 @@ def frontend_logout(authorization: str = Header(default="")):
 def authorization_metadata():
     return {
         "issuer": ISSUER,
+        "authorization_response_iss_parameter_supported": True,
         "authorization_endpoint": ISSUER + "/oauth/authorize",
         "token_endpoint": ISSUER + "/oauth/token",
         "registration_endpoint": ISSUER + "/oauth/register",
