@@ -145,8 +145,13 @@ class PersonalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, 
         )
 
     async def load_authorization_code(self, client: OAuthClientInformationFull, authorization_code: str) -> AuthorizationCode | None:
-        # The one-time exchange below consumes the code only after the SDK validates PKCE.
-        return None
+        raw = oauth_store.get_code(authorization_code)
+        if not raw:
+            return None
+        item = AuthorizationCode.model_validate(raw)
+        if item.client_id != client.client_id or item.expires_at < time.time():
+            return None
+        return item
 
     def _sign_access_token(self, claims: dict[str, Any]) -> str:
         payload = base64.urlsafe_b64encode(json.dumps(claims, separators=(",", ":")).encode()).decode().rstrip("=")
@@ -399,26 +404,102 @@ async def oauth_callback(request: Request):
 _token_cache: dict[str, Any] = {"access_token": None, "expires_at": 0}
 
 
-def google_access_token() -> str:
-    require_env("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "YOUTUBE_REFRESH_TOKEN")
-    if _token_cache["access_token"] and time.time() < _token_cache["expires_at"] - 60:
-        return str(_token_cache["access_token"])
+def current_subject() -> str | None:
+    try:
+        access = get_access_token()
+    except Exception:
+        return None
+    if not access or not access.subject:
+        return None
+    return str(access.subject)
+
+
+def auth_error_result(message: str = "Connect your Google/YouTube account to use this tool.") -> CallToolResult:
+    metadata_url = public_base_url() + "/.well-known/oauth-protected-resource"
+    challenge = (
+        f'Bearer resource_metadata="{metadata_url}", '
+        'error="insufficient_scope", '
+        'error_description="Connect your Google account to access this YouTube channel."'
+    )
+    return CallToolResult(
+        content=[TextContent(type="text", text=message)],
+        _meta={"mcp/www_authenticate": [challenge]},
+        isError=True,
+    )
+
+
+def require_user_auth(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        if not current_subject():
+            return auth_error_result()
+        return fn(*args, **kwargs)
+    return wrapped
+
+
+def _token_cipher() -> Fernet:
+    require_env("TOKEN_ENCRYPTION_KEY")
+    key = hashlib.sha256(("youtube-agent-token-encryption:" + env("TOKEN_ENCRYPTION_KEY")).encode()).digest()
+    return Fernet(base64.urlsafe_b64encode(key))
+
+
+def encrypt_google_refresh_token(token: str) -> str:
+    return _token_cipher().encrypt(token.encode()).decode()
+
+
+def decrypt_google_refresh_token(token: str) -> str:
+    try:
+        return _token_cipher().decrypt(token.encode()).decode()
+    except InvalidToken as exc:
+        raise RuntimeError(
+            "Stored YouTube credentials cannot be decrypted. Check TOKEN_ENCRYPTION_KEY; users may need to reconnect."
+        ) from exc
+
+
+_token_cache: dict[str, dict[str, Any]] = {}
+
+
+def google_access_token(subject: str | None = None) -> str:
+    require_env("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET")
+    subject = subject or current_subject()
+    if not subject:
+        raise RuntimeError("A connected YouTube account is required.")
+    account = oauth_store.get_google_user(subject)
+    if not account or not account.get("refresh_token_enc"):
+        raise RuntimeError("This ChatGPT connection has no active YouTube account. Reconnect Google in the plugin settings.")
+    cached = _token_cache.get(subject)
+    if cached and time.time() < cached["expires_at"] - 60:
+        return str(cached["access_token"])
+    refresh_token = decrypt_google_refresh_token(account["refresh_token_enc"])
     r = requests.post(GOOGLE_TOKEN, data={
-        "client_id": env("GOOGLE_CLIENT_ID"), "client_secret": env("GOOGLE_CLIENT_SECRET"),
-        "refresh_token": env("YOUTUBE_REFRESH_TOKEN"), "grant_type": "refresh_token",
+        "client_id": env("GOOGLE_CLIENT_ID"),
+        "client_secret": env("GOOGLE_CLIENT_SECRET"),
+        "refresh_token": refresh_token,
+        "grant_type": "refresh_token",
     }, timeout=30)
+    if r.status_code in (400, 401):
+        _token_cache.pop(subject, None)
+        raise RuntimeError("Google rejected this user's refresh token. Reconnect the YouTube account and approve access again.")
     r.raise_for_status()
     payload = r.json()
-    _token_cache["access_token"] = payload["access_token"]
-    _token_cache["expires_at"] = time.time() + int(payload.get("expires_in", 3600))
+    _token_cache[subject] = {
+        "access_token": payload["access_token"],
+        "expires_at": time.time() + int(payload.get("expires_in", 3600)),
+    }
+    if payload.get("refresh_token"):
+        oauth_store.save_google_user(
+            subject, account["google_sub"], account["email"],
+            encrypt_google_refresh_token(payload["refresh_token"]), account.get("scopes", []),
+        )
     return str(payload["access_token"])
 
 
-def api_call(path: str, params: Optional[dict] = None, method: str = "GET", body: Optional[dict] = None, authenticated: bool = True):
+
+def api_call(path: str, params: Optional[dict] = None, method: str = "GET", body: Optional[dict] = None, authenticated: bool = True, subject: str | None = None):
     headers = {"Accept": "application/json"}
     p = dict(params or {})
     if authenticated:
-        headers["Authorization"] = "Bearer " + google_access_token()
+        headers["Authorization"] = "Bearer " + google_access_token(subject)
     else:
         require_env("YOUTUBE_API_KEY")
         p["key"] = env("YOUTUBE_API_KEY")
@@ -430,8 +511,8 @@ def api_call(path: str, params: Optional[dict] = None, method: str = "GET", body
     return r.json() if r.content else {}
 
 
-def analytics_call(params: dict):
-    headers = {"Authorization": "Bearer " + google_access_token(), "Accept": "application/json"}
+def analytics_call(params: dict, subject: str | None = None):
+    headers = {"Authorization": "Bearer " + google_access_token(subject), "Accept": "application/json"}
     r = requests.get(YT_ANALYTICS, params=params, headers=headers, timeout=45)
     if r.status_code >= 400:
         try: detail = r.json()
@@ -447,11 +528,15 @@ _PENDING_APPROVALS: dict[str, dict[str, Any]] = {}
 
 
 def prepare_approval(action: str, payload: dict[str, Any], preview: dict[str, Any]) -> dict[str, Any]:
+    subject = current_subject()
+    if not subject:
+        raise RuntimeError("Connect your YouTube account before preparing this action.")
     token = secrets.token_urlsafe(32)
-    _PENDING_APPROVALS[token] = {
+    record = {
         "action": action, "payload": payload, "preview": preview,
-        "expires_at": time.time() + 900,
+        "subject": subject, "expires_at": time.time() + 900,
     }
+    oauth_store.save_approval(token, record, record["expires_at"])
     url = public_base_url() + "/approve/" + token
     return {
         "status": "awaiting_manual_owner_approval",
@@ -704,7 +789,7 @@ def prepare_my_video_metadata_update(video_id: str, title: str = "", description
     return prepare_approval("video_metadata", {"body": body, "video_id": video_id}, preview)
 
 
-def perform_youtube_upload(payload: dict[str, Any]) -> dict:
+def perform_youtube_upload(payload: dict[str, Any], subject: str) -> dict:
     video_url = payload["video_url"]
     validate_public_https_url(video_url)
     with requests.get(video_url, stream=True, timeout=60, allow_redirects=False) as download:
@@ -728,7 +813,7 @@ def perform_youtube_upload(payload: dict[str, Any]) -> dict:
             metadata = {"snippet": {"title": payload["title"], "description": payload["description"],
                                     "categoryId": payload["category_id"], "tags": payload["tags"]},
                         "status": {"privacyStatus": payload["privacy_status"], "selfDeclaredMadeForKids": False}}
-            headers = {"Authorization": "Bearer " + google_access_token(), "Content-Type": "application/json",
+            headers = {"Authorization": "Bearer " + google_access_token(subject), "Content-Type": "application/json",
                        "X-Upload-Content-Type": content_type, "X-Upload-Content-Length": str(total)}
             init = requests.post("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
                                  headers=headers, json=metadata, timeout=45)
@@ -793,29 +878,29 @@ def render_approval_page(token: str, record: dict[str, Any], message: str = "") 
 
 async def approve_action(request: Request):
     token = request.path_params.get("token", "")
-    record = _PENDING_APPROVALS.get(token)
+    record = oauth_store.get_approval(token)
     if not record or record["expires_at"] < time.time():
-        _PENDING_APPROVALS.pop(token, None)
+        # Expired approval records are not executed; the browser link can be prepared again.
         return HTMLResponse("<h2>Approval link expired or already used.</h2><p>Prepare the action again in ChatGPT.</p>", status_code=410)
     if request.method == "GET":
         return render_approval_page(token, record)
     # Consume before executing so retries or concurrent clicks cannot duplicate a write.
-    record = _PENDING_APPROVALS.pop(token, None)
+    record = oauth_store.consume_approval(token)
     if not record:
         return HTMLResponse("<h2>Approval link already used.</h2>", status_code=410)
     try:
         payload = record["payload"]
         if record["action"] == "comment_reply":
-            result = api_call("comments", {"part": "snippet"}, method="POST",
+            result = api_call("comments", {"part": "snippet"}, method="POST", subject=record["subject"],
                 body={"snippet": {"parentId": payload["parent_comment_id"], "textOriginal": payload["reply_text"]}})
             summary = {"posted": True, "comment_id": result.get("id"), "text": payload["reply_text"]}
         elif record["action"] == "video_metadata":
-            result = api_call("videos", {"part": "snippet,status"}, method="PUT", body=payload["body"])
+            result = api_call("videos", {"part": "snippet,status"}, method="PUT", body=payload["body"], subject=record["subject"])
             summary = {"updated": True, "video_id": payload["video_id"],
                        "title": result.get("snippet", {}).get("title"),
                        "privacy_status": result.get("status", {}).get("privacyStatus")}
         elif record["action"] == "video_upload":
-            summary = perform_youtube_upload(payload)
+            summary = perform_youtube_upload(payload, record["subject"])
         else:
             raise ValueError("Unknown approval action.")
         output = html.escape(json.dumps(summary, indent=2, ensure_ascii=False))
