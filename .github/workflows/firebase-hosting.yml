@@ -21,10 +21,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Deploy frontend to existing Firebase Hosting
+      - name: Deploy frontend to mcpagent Firebase Hosting site
         uses: FirebaseExtended/action-hosting-deploy@v0
         with:
           repoToken: ${{ secrets.GITHUB_TOKEN }}
-          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_UNITEDCRYPTONETWORK }}
-          projectId: unitedcryptonetwork
+          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_YOUTUBEMCPAGENT }}
+          projectId: youtubemcpagent
+          target: mcpagent
           channelId: live
