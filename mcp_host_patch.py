@@ -1,5 +1,5 @@
-"""Compatibility module retained for the existing Render start command.
+"""Compatibility module required by the existing Render service start command.
 
-The login-only OAuth service does not expose the MCP transport; the production
-YouTube Agent MCP service remains separate and unchanged.
+This is a standalone OAuth login service. The production YouTube Agent MCP
+service remains a separate Render service.
 """
