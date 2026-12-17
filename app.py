@@ -1020,7 +1020,7 @@ async def _list_tools_with_security_schemes():
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
                 "properties": {
-                    "id": {"type": "string", "minLength": 1, "pattern": r"\\S"},
+                    "id": {"type": "string", "minLength": 1, "pattern": r"\S"},
                     "name": {"type": "string"},
                     "email": {"type": "string"},
                     "nickname": {"type": "string"},
