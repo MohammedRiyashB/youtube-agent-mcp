@@ -333,23 +333,45 @@ REQUIRED_HELPERS = [
 async def health(_: Request):
     installed = [name for name in REQUIRED_SKILLS if (SKILLS / name / "SKILL.md").is_file()]
     missing_helpers = [name for name in REQUIRED_HELPERS if not (ROOT / name).is_file()]
-    complete = len(installed) == len(REQUIRED_SKILLS) and not missing_helpers
+    skills_ready = len(installed) == len(REQUIRED_SKILLS) and not missing_helpers
     try:
         oauth_storage_ready = oauth_store.healthcheck()
     except Exception:
         oauth_storage_ready = False
+    missing_oauth_env = [
+        name for name in ("APP_SECRET", "TOKEN_ENCRYPTION_KEY", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET")
+        if not env(name)
+    ]
+    google_oauth_configured = (
+        not missing_oauth_env
+        and bool(get_redirect_uri())
+    )
+    ready = skills_ready and oauth_storage_ready and google_oauth_configured
+    blockers = []
+    if not skills_ready:
+        blockers.append("One or more upstream skills or helper files are missing.")
+    if not oauth_storage_ready:
+        blockers.append("Persistent OAuth storage is unavailable; check DATABASE_URL.")
+    if missing_oauth_env:
+        blockers.append("Missing OAuth environment variables: " + ", ".join(missing_oauth_env))
+    if not get_redirect_uri():
+        blockers.append("Google callback URL is not configured.")
     return JSONResponse({
         "ok": True,
+        "ready": ready,
         "service": "youtube-agent-mcp",
         "mcp": "/mcp",
-        "upstream_skills_installed": complete,
+        "upstream_skills_installed": skills_ready,
         "installed_skill_count": len(installed),
         "required_skill_count": len(REQUIRED_SKILLS),
         "installed_skills": installed,
         "missing_helpers": missing_helpers,
         "oauth_storage_ready": oauth_storage_ready,
         "multi_user_oauth": True,
-        "google_oauth_configured": bool(env("GOOGLE_CLIENT_ID") and env("GOOGLE_CLIENT_SECRET") and get_redirect_uri()),
+        "google_oauth_configured": google_oauth_configured,
+        "google_redirect_uri_configured": bool(get_redirect_uri()),
+        "missing_oauth_environment_variables": missing_oauth_env,
+        "blockers": blockers,
     })
 
 
