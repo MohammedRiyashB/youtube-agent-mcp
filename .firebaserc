@@ -1,5 +1,14 @@
 {
   "projects": {
-    "default": "unitedcryptonetwork"
+    "default": "youtubemcpagent"
+  },
+  "targets": {
+    "youtubemcpagent": {
+      "hosting": {
+        "mcpagent": [
+          "mcpagent"
+        ]
+      }
+    }
   }
 }
