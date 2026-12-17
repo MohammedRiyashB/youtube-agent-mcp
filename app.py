@@ -430,9 +430,10 @@ async def run_protocol_smoke_tests():
 
         # Simulate Google's successful consent callback without making an external account change.
         # This exercises our callback -> one-time code -> PKCE token exchange -> refresh/revoke path.
-        global exchange_google_code, yt_api
+        global exchange_google_code, yt_api, google_api_request
         original_exchange = exchange_google_code
         original_yt_api = yt_api
+        original_google_api_request = google_api_request
         original_get_user = oauth_store.get_session_user
         original_create_session = oauth_store.create_session
         original_create_auth_code = oauth_store.create_mcp_auth_code
@@ -496,9 +497,15 @@ async def run_protocol_smoke_tests():
         }
         mock_video = {
             "id": "startup-smoke-video",
-            "snippet": {"title": "Startup Smoke Video", "description": "test", "channelTitle": "Startup Smoke Channel"},
+            "snippet": {"title": "Startup Smoke Video", "description": "test", "channelTitle": "Startup Smoke Channel", "categoryId": "20", "tags": ["smoke"]},
             "statistics": {"viewCount": "29", "likeCount": "3", "commentCount": "1"},
             "contentDetails": {"duration": "PT1M"},
+            "status": {"privacyStatus": "private", "license": "youtube", "embeddable": True},
+        }
+        mock_playlist = {
+            "id": "startup-smoke-playlist",
+            "snippet": {"title": "Startup Smoke Playlist", "description": "test"},
+            "status": {"privacyStatus": "private"},
         }
 
         def fake_yt_api(session_id, endpoint, params):
@@ -510,14 +517,22 @@ async def run_protocol_smoke_tests():
                 return {"items": [{"contentDetails": {"videoId": "startup-smoke-video"}}]}
             if endpoint == "videos":
                 return {"items": [mock_video]}
+            if endpoint == "playlists":
+                return {"items": [mock_playlist]}
             if endpoint == "search":
                 return {"items": [{"id": {"videoId": "startup-smoke-video"}, "snippet": mock_video["snippet"]}]}
             if endpoint == "commentThreads":
                 return {"items": [{"id": "startup-smoke-comment", "snippet": {"topLevelComment": {"snippet": {"textDisplay": "Smoke test comment"}}}}]}
             return {"items": []}
 
+        def fake_google_api_request(session_id, method, url, params=None, json_body=None):
+            if session_id != smoke_session:
+                return original_google_api_request(session_id, method, url, params, json_body)
+            return {"id": "startup-smoke-resource", "items": [], "rows": [], "ok": True}
+
         exchange_google_code = fake_exchange_google_code
         yt_api = fake_yt_api
+        google_api_request = fake_google_api_request
         oauth_store.get_session_user = fake_get_user
         oauth_store.create_session = fake_create_session
         oauth_store.create_mcp_auth_code = fake_create_auth_code
@@ -627,6 +642,19 @@ async def run_protocol_smoke_tests():
                 "analyze_youtube_retention": {"retention_csv": retention_csv, "duration_seconds": 120},
                 "rank_viral_youtube_videos": {"collected_videos_json": viral_json, "minimum_channel_multiple": 1.5},
                 "get_youtube_voice_profile_template": {},
+                "update_youtube_video_metadata": {"video_id": "startup-smoke-video", "title": "Updated smoke title"},
+                "set_youtube_video_privacy": {"video_id": "startup-smoke-video", "privacy_status": "unlisted"},
+                "post_youtube_comment": {"video_id": "startup-smoke-video", "text": "Smoke test comment"},
+                "update_youtube_comment": {"comment_id": "startup-smoke-comment", "text": "Edited smoke comment"},
+                "delete_youtube_comment": {"comment_id": "startup-smoke-comment"},
+                "create_youtube_playlist": {"title": "Smoke playlist", "description": "test", "privacy_status": "private"},
+                "update_youtube_playlist": {"playlist_id": "startup-smoke-playlist", "title": "Updated smoke playlist"},
+                "add_video_to_playlist": {"playlist_id": "startup-smoke-playlist", "video_id": "startup-smoke-video"},
+                "remove_playlist_item": {"playlist_item_id": "startup-smoke-item"},
+                "query_youtube_analytics": {"start_date": "2026-12-01", "end_date": "2026-12-17", "metrics": "views,estimatedMinutesWatched"},
+                "list_youtube_reporting_jobs": {},
+                "create_youtube_reporting_job": {"report_type_id": "channel_basic_a3"},
+                "list_youtube_reporting_reports": {"job_id": "startup-smoke-job"},
             }
             passed_tools = []
             for index, (tool_name, arguments) in enumerate(test_calls.items(), start=10):
@@ -657,6 +685,7 @@ async def run_protocol_smoke_tests():
         finally:
             exchange_google_code = original_exchange
             yt_api = original_yt_api
+            google_api_request = original_google_api_request
             oauth_store.get_session_user = original_get_user
             oauth_store.create_session = original_create_session
             oauth_store.create_mcp_auth_code = original_create_auth_code
@@ -1222,7 +1251,9 @@ def update_youtube_video_metadata(
     found = yt_api(sid, "videos", {"part": "snippet", "id": video_id.strip(), "maxResults": 1}).get("items") or []
     if not found:
         raise ValueError("The video was not found or is not accessible to this account.")
-    snippet = dict(found[0].get("snippet") or {})
+    current_snippet = found[0].get("snippet") or {}
+    writable_fields = ("title", "description", "tags", "categoryId", "defaultLanguage", "defaultAudioLanguage")
+    snippet = {key: current_snippet[key] for key in writable_fields if key in current_snippet}
     if title is not None:
         if not title.strip() or len(title) > 100:
             raise ValueError("title must contain 1 to 100 characters.")
@@ -1255,12 +1286,6 @@ def set_youtube_video_privacy(video_id: str, privacy_status: str) -> dict:
     status = dict(item.get("status") or {})
     status["privacyStatus"] = privacy_status
     body = {"id": video_id.strip(), "status": status}
-    if item.get("snippet"):
-        body["snippet"] = item["snippet"]
-        return google_api_request(
-            sid, "PUT", "https://www.googleapis.com/youtube/v3/videos",
-            params={"part": "snippet,status"}, json_body=body,
-        )
     return google_api_request(
         sid, "PUT", "https://www.googleapis.com/youtube/v3/videos",
         params={"part": "status"}, json_body=body,
@@ -1338,7 +1363,8 @@ def update_youtube_playlist(
     if not found:
         raise ValueError("The playlist was not found or is not accessible to this account.")
     item = found[0]
-    snippet = dict(item.get("snippet") or {})
+    current_snippet = item.get("snippet") or {}
+    snippet = {key: current_snippet[key] for key in ("title", "description", "defaultLanguage") if key in current_snippet}
     status = dict(item.get("status") or {})
     if title is not None:
         if not title.strip():
