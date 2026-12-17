@@ -8,6 +8,7 @@ import secrets
 import subprocess
 import tempfile
 import contextvars
+import time
 from functools import wraps
 from pathlib import Path
 from contextlib import asynccontextmanager
@@ -157,12 +158,17 @@ def client_metadata(client_id):
             metadata = response.json()
         except Exception:
             raise HTTPException(status_code=400, detail="ChatGPT client metadata could not be retrieved.")
-        if metadata.get("client_id") and metadata["client_id"] != client_id:
-            raise HTTPException(status_code=400, detail="Client metadata client_id does not match the request.")
+        redirects = metadata.get("redirect_uris")
+        if metadata.get("client_id") != client_id:
+            raise HTTPException(status_code=400, detail="Client metadata must contain the exact client_id URL.")
+        if not isinstance(redirects, list) or not redirects or not all(
+            isinstance(uri, str) and is_safe_redirect(uri) for uri in redirects
+        ):
+            raise HTTPException(status_code=400, detail="Client metadata contains invalid redirect_uris.")
         return {
             "client_id": client_id,
             "client_name": metadata.get("client_name") or "ChatGPT",
-            "redirect_uris": metadata.get("redirect_uris") or [],
+            "redirect_uris": redirects,
         }
     try:
         return sign("mcp-dcr-client").loads(client_id, max_age=5 * 365 * 24 * 60 * 60)
@@ -254,7 +260,8 @@ SECURITY_META = {"securitySchemes": [{"type": "oauth2", "scopes": ["youtube.read
 def authentication_required_result():
     challenge = (
         f'Bearer resource_metadata="{ISSUER}/.well-known/oauth-protected-resource", '
-        'error="unauthorized", '
+        'scope="youtube.readonly", '
+        'error="insufficient_scope", '
         'error_description="Connect your Google YouTube account to continue"'
     )
     return CallToolResult(
@@ -326,6 +333,20 @@ def healthz():
         "cimd_supported": True,
         "dcr_supported": True,
         "skills_installed": skill_count,
+        "registered_tools": len(mcp._tool_manager.list_tools()),
+        "tool_names": sorted(tool.name for tool in mcp._tool_manager.list_tools()),
+        "required_helpers_installed": all(
+            (SKILLS_ROOT / relative).is_file()
+            for relative in (
+                "skills/yt-script/hookscore.py",
+                "skills/yt-package/title.py",
+                "skills/yt-edit/deadair.py",
+                "skills/yt-chapters/chapters.py",
+                "skills/yt-retention/retention.py",
+                "skills/yt-viral/swipe.py",
+                "templates/voice.md",
+            )
+        ),
     }
 
 
@@ -471,7 +492,6 @@ def authorization_metadata():
         "token_endpoint_auth_methods_supported": ["none"],
         "code_challenge_methods_supported": ["S256"],
         "scopes_supported": sorted(MCP_SCOPES),
-        "client_id_metadata_document_supported": True,
     }
 
 
@@ -506,14 +526,24 @@ async def oauth_register(request: Request):
     if not all(isinstance(uri, str) and is_safe_redirect(uri) for uri in redirect_uris):
         raise HTTPException(status_code=400, detail="Only HTTPS callback URLs or localhost callbacks are accepted.")
     grant_types = body.get("grant_types") or ["authorization_code", "refresh_token"]
-    if "authorization_code" not in grant_types:
-        raise HTTPException(status_code=400, detail="authorization_code is required.")
+    if (
+        not isinstance(grant_types, list)
+        or "authorization_code" not in grant_types
+        or not set(grant_types).issubset({"authorization_code", "refresh_token"})
+    ):
+        raise HTTPException(status_code=400, detail="Only authorization_code and refresh_token grants are supported.")
+    response_types = body.get("response_types") or ["code"]
+    if not isinstance(response_types, list) or "code" not in response_types or set(response_types) != {"code"}:
+        raise HTTPException(status_code=400, detail="Only the code response type is supported.")
+    auth_method = body.get("token_endpoint_auth_method") or "none"
+    if auth_method != "none":
+        raise HTTPException(status_code=400, detail="This public OAuth client must use token_endpoint_auth_method=none.")
     name = str(body.get("client_name") or body.get("application_name") or "ChatGPT MCP Client")[:120]
     client_data = {
         "client_name": name,
         "redirect_uris": redirect_uris,
         "token_endpoint_auth_method": "none",
-        "grant_types": ["authorization_code", "refresh_token"],
+        "grant_types": grant_types,
         "response_types": ["code"],
     }
     client_id = sign("mcp-dcr-client").dumps(client_data)
@@ -524,8 +554,7 @@ async def oauth_register(request: Request):
         "grant_types": client_data["grant_types"],
         "response_types": client_data["response_types"],
         "token_endpoint_auth_method": "none",
-        "client_id_issued_at": 0,
-        "client_secret_expires_at": 0,
+        "client_id_issued_at": int(time.time()),
     }
 
 
@@ -680,6 +709,25 @@ def get_my_youtube_channel() -> dict:
     """Get the connected user's YouTube channel profile and subscriber/video statistics."""
     data = yt_api(current_session(), "channels", {"part": "snippet,statistics,contentDetails", "mine": "true", "maxResults": 50})
     return {"channels": data.get("items") or []}
+
+
+@mcp.tool(meta={**SECURITY_META, "openai/profile": True}, structured_output=False)
+@oauth_required
+def get_my_youtube_profile() -> CallToolResult:
+    """Return the stable Google account identity for this authenticated ChatGPT connection."""
+    user = oauth_store.get_session_user(current_session())
+    if not user or not user.get("user_id"):
+        return authentication_required_result()
+    profile = {
+        "id": str(user["user_id"]),
+        "name": user.get("name") or "YouTube account",
+        "email": user.get("email") or "",
+    }
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(profile, ensure_ascii=False))],
+        structuredContent=profile,
+        isError=False,
+    )
 
 
 @mcp.tool(meta=SECURITY_META, structured_output=False)
