@@ -51,6 +51,10 @@ def main() -> None:
     google_redirect = server.get_redirect_uri()
 
     with TestClient(server.app, base_url="https://localhost") as http:
+        root_response = http.get("/")
+        require(root_response.status_code == 200, f"service root route failed: {root_response.status_code}")
+        require(root_response.json().get("mcp") == base + "/mcp", "service root route reports the wrong MCP endpoint")
+
         health = http.get("/healthz")
         require(health.status_code == 200, f"health endpoint failed: {health.status_code}")
         health_data = health.json()
