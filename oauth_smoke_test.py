@@ -71,6 +71,64 @@ def main() -> None:
         require(isinstance(resource_meta.get("authorization_servers"), list), "authorization_servers must be a list")
         require(base.rstrip("/") in [str(value).rstrip("/") for value in resource_meta.get("authorization_servers", [])], "authorization server not advertised")
 
+        # Website Connect YouTube button must start a real Google OAuth flow,
+        # persist a per-Google-user encrypted refresh token, and never return 410.
+        website_start = http.get("/oauth/youtube/start", follow_redirects=False)
+        require(website_start.status_code in (302, 303),
+                f"website OAuth start failed: {website_start.status_code} {website_start.text}")
+        website_google_url = website_start.headers.get("location", "")
+        require(website_google_url.startswith(server.GOOGLE_AUTH),
+                "website Connect YouTube did not redirect to Google")
+        website_google_query = parse_qs(urlparse(website_google_url).query)
+        require(website_google_query.get("prompt") == ["select_account consent"],
+                "website OAuth is missing account chooser/consent")
+        require(website_google_query.get("access_type") == ["offline"],
+                "website OAuth is missing offline refresh-token access")
+        website_google_state = website_google_query["state"][0]
+        with patch.object(
+            server.requests,
+            "post",
+            return_value=FakeResponse({
+                "access_token": "website-google-access",
+                "refresh_token": "website-google-refresh",
+                "expires_in": 3600,
+                "scope": "openid email https://www.googleapis.com/auth/youtube.readonly",
+            }),
+        ), patch.object(
+            server.requests,
+            "get",
+            return_value=FakeResponse({
+                "sub": "website-google-sub",
+                "email": "website@example.test",
+                "email_verified": True,
+            }),
+        ):
+            website_callback = http.get(
+                "/oauth/youtube/callback?" + urlencode({
+                    "state": website_google_state,
+                    "code": "fake-website-google-code",
+                }),
+                follow_redirects=False,
+            )
+        require(website_callback.status_code == 200,
+                f"website Google callback failed: {website_callback.status_code} {website_callback.text}")
+        require("YouTube connected successfully" in website_callback.text,
+                "website callback did not show successful connection")
+        website_subject = "google_" + hashlib.sha256("website-google-sub".encode()).hexdigest()
+        website_user = oauth_store.get_google_user(website_subject)
+        require(website_user is not None, "website Google account was not persisted")
+        require(server.decrypt_google_refresh_token(website_user["refresh_token_enc"]) == "website-google-refresh",
+                "website Google refresh token was not encrypted and stored")
+        replayed_website_callback = http.get(
+            "/oauth/youtube/callback?" + urlencode({
+                "state": website_google_state,
+                "code": "fake-website-google-code",
+            }),
+            follow_redirects=False,
+        )
+        require(replayed_website_callback.status_code == 400,
+                "website OAuth callback state was reusable")
+
         # Register a simulated ChatGPT OAuth client with public-client auth + PKCE.
         redirect_uri = "https://chatgpt.com/connector/oauth/smoke-test"
         registration = http.post("/register", json={
