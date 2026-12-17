@@ -48,7 +48,9 @@
     try {
       const response = await fetch(url + "/healthz", {cache: "no-store"});
       const body = await response.json().catch(() => ({}));
-      setBackendStatus(kind, response.ok && body.ok !== false, response.ok ? "Online" : "Unavailable");
+      const ready = response.ok && body.ok !== false && (kind !== "oauth" || (body.database_ready === true && body.oauth_ready === true));
+      const state = !response.ok ? "Unavailable" : kind === "oauth" && body.database_ready !== true ? "Database config" : kind === "oauth" && body.oauth_ready !== true ? "OAuth config" : ready ? "Ready" : "Unavailable";
+      setBackendStatus(kind, ready, state);
     } catch (_) {
       setBackendStatus(kind, false, "Waking / offline");
     }
