@@ -1,15 +1,10 @@
-import base64
 import shutil
 import subprocess
 from pathlib import Path
 
-payload = Path("bundle.b64").read_text(encoding="utf-8").strip()
-base64.b64decode(payload, validate=True)
-
-extract_root = Path("/tmp/ytbundle/youtube-agent-mcp")
-extract_root.mkdir(parents=True, exist_ok=True)
-
-skills_dir = Path("/opt/youtube-agent-skill")
+repo_root = Path(__file__).resolve().parent
+skills_dir = repo_root / "vendor" / "youtube-agent-skill"
+skills_dir.parent.mkdir(parents=True, exist_ok=True)
 if skills_dir.exists():
     shutil.rmtree(skills_dir)
 
@@ -36,9 +31,10 @@ helpers = [
     "skills/yt-chapters/chapters.py",
     "skills/yt-retention/retention.py",
     "skills/yt-viral/swipe.py",
+    "templates/voice.md",
 ]
 missing = [name for name in helpers if not (skills_dir / name).is_file()]
 if missing:
-    raise RuntimeError(f"Missing upstream YouTube helper scripts: {missing}")
+    raise RuntimeError(f"Missing upstream skill resources: {missing}")
 
-print(f"Installed {len(skill_names)} YouTube skills and {len(helpers)} helper scripts from upstream.", flush=True)
+print(f"Installed {len(skill_names)} YouTube skills and {len(helpers)-1} helper scripts from upstream.", flush=True)
