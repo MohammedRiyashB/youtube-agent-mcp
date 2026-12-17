@@ -8,6 +8,7 @@ import secrets
 import subprocess
 import tempfile
 import contextvars
+from functools import wraps
 from pathlib import Path
 from contextlib import asynccontextmanager
 from urllib.parse import urlencode, quote, urlsplit, parse_qs
@@ -18,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, TextContent
 
 import oauth_store
 
@@ -245,6 +247,30 @@ def current_session():
     if not session_id:
         raise RuntimeError("Connect your Google/YouTube account in the ChatGPT authorization dialog first.")
     return session_id
+
+SECURITY_META = {"securitySchemes": [{"type": "oauth2", "scopes": ["youtube.readonly"]}]}
+
+
+def authentication_required_result():
+    challenge = (
+        f'Bearer resource_metadata="{ISSUER}/.well-known/oauth-protected-resource", '
+        'error="unauthorized", '
+        'error_description="Connect your Google YouTube account to continue"'
+    )
+    return CallToolResult(
+        content=[TextContent(type="text", text="Authentication required. Connect your Google/YouTube account to continue.")],
+        isError=True,
+        _meta={"mcp/www_authenticate": [challenge]},
+    )
+
+
+def oauth_required(function):
+    @wraps(function)
+    def guarded(*args, **kwargs):
+        if CURRENT_MCP_SESSION.get() is None:
+            return authentication_required_result()
+        return function(*args, **kwargs)
+    return guarded
 
 
 # MCP server and its lifespan are created before the FastAPI app.
@@ -620,7 +646,9 @@ async def oauth_revoke(request: Request):
     return JSONResponse({}, headers={"Cache-Control": "no-store"})
 
 
-# Protect the MCP transport while leaving public OAuth discovery/authorization endpoints open.
+# Bind a validated user session when a bearer token is present.
+# Unauthenticated initialize/tools/list requests are allowed so ChatGPT can read
+# each tool's securitySchemes and trigger OAuth from the tool-level _meta challenge.
 class MCPBearerAuth:
     def __init__(self, inner_app):
         self.inner_app = inner_app
@@ -637,18 +665,7 @@ class MCPBearerAuth:
         authorization = headers.get("authorization", "")
         token = authorization.split(" ", 1)[1].strip() if authorization.lower().startswith("bearer ") else ""
         payload = decode_access_token(token) if token else None
-        if not payload:
-            response = JSONResponse(
-                {"error": "unauthorized", "message": "Authorize this MCP server with your Google/YouTube account."},
-                status_code=401,
-                headers={
-                    "WWW-Authenticate": f'Bearer resource_metadata="{ISSUER}/.well-known/oauth-protected-resource"',
-                    "Cache-Control": "no-store",
-                },
-            )
-            await response(scope, receive, send)
-            return
-        reset = CURRENT_MCP_SESSION.set(payload["sid"])
+        reset = CURRENT_MCP_SESSION.set(payload["sid"] if payload else None)
         try:
             await self.inner_app(scope, receive, send)
         finally:
@@ -656,14 +673,14 @@ class MCPBearerAuth:
 
 
 # Read-only YouTube MCP tools.
-@mcp.tool()
+@mcp.tool(meta=SECURITY_META, structured_output=False)
 def get_my_youtube_channel() -> dict:
     """Get the connected user's YouTube channel profile and subscriber/video statistics."""
     data = yt_api(current_session(), "channels", {"part": "snippet,statistics,contentDetails", "mine": "true", "maxResults": 50})
     return {"channels": data.get("items") or []}
 
 
-@mcp.tool()
+@mcp.tool(meta=SECURITY_META, structured_output=False)
 def list_my_youtube_videos(max_results: int = 10) -> dict:
     """List the signed-in user's latest uploaded videos and their public statistics."""
     sid = current_session()
@@ -686,7 +703,7 @@ def list_my_youtube_videos(max_results: int = 10) -> dict:
     return {"videos": videos.get("items") or []}
 
 
-@mcp.tool()
+@mcp.tool(meta=SECURITY_META, structured_output=False)
 def search_youtube_videos(query: str, max_results: int = 10) -> dict:
     """Search public YouTube videos by query using YouTube Data API."""
     if not query.strip():
@@ -697,7 +714,7 @@ def search_youtube_videos(query: str, max_results: int = 10) -> dict:
     })
 
 
-@mcp.tool()
+@mcp.tool(meta=SECURITY_META, structured_output=False)
 def get_youtube_video_details(video_id: str) -> dict:
     """Get a video's title, description, duration, views, likes and channel information."""
     if not video_id.strip():
@@ -707,7 +724,7 @@ def get_youtube_video_details(video_id: str) -> dict:
     })
 
 
-@mcp.tool()
+@mcp.tool(meta=SECURITY_META, structured_output=False)
 def list_youtube_video_comments(video_id: str, max_results: int = 30) -> dict:
     """Read top-level comments for a YouTube video. This tool never posts comments."""
     if not video_id.strip():
@@ -746,7 +763,7 @@ def add_skill_tool(slug, description):
         """Load the complete upstream instructions for this YouTube skill."""
         return skill_text(slug)
     load_skill.__name__ = "load_" + slug.replace("-", "_") + "_skill"
-    mcp.tool(name=load_skill.__name__, description=description)(load_skill)
+    mcp.tool(name=load_skill.__name__, description=description, meta=SECURITY_META, structured_output=False)(oauth_required(load_skill))
 
 
 for skill_slug, skill_description in SKILLS.items():
@@ -767,7 +784,7 @@ def run_skill_helper(relative_path, input_text, suffix, options=None):
         return (result.stdout or "").strip() or (result.stderr or "").strip()
 
 
-@mcp.tool()
+@mcp.tool(meta=SECURITY_META, structured_output=False)
 def score_youtube_hook(hook: str) -> str:
     """Run the upstream yt-script hookscore.py helper on a proposed hook."""
     script = SKILLS_ROOT / "skills/yt-script/hookscore.py"
@@ -777,7 +794,7 @@ def score_youtube_hook(hook: str) -> str:
     return result.stdout.strip()
 
 
-@mcp.tool()
+@mcp.tool(meta=SECURITY_META, structured_output=False)
 def lint_youtube_title_thumbnail(title: str, thumbnail_text: str) -> str:
     """Run the upstream yt-package title and thumbnail linter."""
     script = SKILLS_ROOT / "skills/yt-package/title.py"
@@ -790,33 +807,33 @@ def lint_youtube_title_thumbnail(title: str, thumbnail_text: str) -> str:
     return result.stdout.strip()
 
 
-@mcp.tool()
+@mcp.tool(meta=SECURITY_META, structured_output=False)
 def create_youtube_edit_decision_list(transcript_srt: str) -> str:
     """Use the upstream yt-edit helper to return timecoded cuts and filler cues."""
     return run_skill_helper("skills/yt-edit/deadair.py", transcript_srt, ".srt", ["--json"])
 
 
-@mcp.tool()
+@mcp.tool(meta=SECURITY_META, structured_output=False)
 def generate_youtube_chapters(transcript_srt: str, target_count: int = 8) -> str:
     """Use the upstream yt-chapters helper to generate and validate chapters."""
     return run_skill_helper("skills/yt-chapters/chapters.py", transcript_srt, ".srt", ["--target", max(3, min(int(target_count), 30))])
 
 
-@mcp.tool()
+@mcp.tool(meta=SECURITY_META, structured_output=False)
 def analyze_youtube_retention(retention_csv: str, duration_seconds: int = 0) -> str:
     """Use the upstream yt-retention helper to analyze a YouTube Studio CSV export."""
     options = ["--duration", int(duration_seconds)] if duration_seconds > 0 else []
     return run_skill_helper("skills/yt-retention/retention.py", retention_csv, ".csv", options)
 
 
-@mcp.tool()
+@mcp.tool(meta=SECURITY_META, structured_output=False)
 def rank_viral_youtube_videos(collected_videos_json: str, minimum_channel_multiple: float = 2.0) -> str:
     """Use the upstream yt-viral helper to rank public-video outliers by channel median."""
     minimum = max(1.0, min(float(minimum_channel_multiple), 100.0))
     return run_skill_helper("skills/yt-viral/swipe.py", collected_videos_json, ".json", ["--min", minimum])
 
 
-@mcp.tool()
+@mcp.tool(meta=SECURITY_META, structured_output=False)
 def get_youtube_voice_profile_template() -> str:
     """Return the upstream templates/voice.md starter template."""
     template = SKILLS_ROOT / "templates" / "voice.md"
