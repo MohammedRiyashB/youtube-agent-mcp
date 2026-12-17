@@ -68,7 +68,7 @@ def main() -> None:
         require(resource_meta_response.status_code == 200, "protected resource metadata endpoint failed")
         resource_meta = resource_meta_response.json()
         require(resource_meta.get("resource") == resource, "protected resource identifier mismatch")
-        require(base in resource_meta.get("authorization_servers", []), "authorization server not advertised")
+        require(base.rstrip("/") in [str(value).rstrip("/") for value in resource_meta.get("authorization_servers", [])], "authorization server not advertised")
 
         # Register a simulated ChatGPT OAuth client with public-client auth + PKCE.
         redirect_uri = "https://chatgpt.com/connector/oauth/smoke-test"
