@@ -200,6 +200,17 @@ def save_code(code: str, value: dict[str, Any], expires_at: float) -> None:
     )
 
 
+def get_code(code: str) -> dict[str, Any] | None:
+    _ready()
+    row = _run(
+        "SELECT code_json,expires_at,consumed FROM mcp_oauth_codes WHERE code=?",
+        (code,), True,
+    )
+    if not row or row["consumed"] or float(row["expires_at"]) < time.time():
+        return None
+    return _load(row["code_json"])
+
+
 def consume_code(code: str) -> dict[str, Any] | None:
     _ready()
     row = _run(
