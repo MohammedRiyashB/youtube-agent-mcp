@@ -3,6 +3,9 @@ import subprocess
 from pathlib import Path
 
 repo_root = Path(__file__).resolve().parent
+# Preserve the existing Render build command's expected bundle extraction path.
+Path("/tmp/ytbundle/youtube-agent-mcp").mkdir(parents=True, exist_ok=True)
+
 skills_dir = repo_root / "vendor" / "youtube-agent-skill"
 skills_dir.parent.mkdir(parents=True, exist_ok=True)
 if skills_dir.exists():
