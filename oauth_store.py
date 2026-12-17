@@ -124,8 +124,20 @@ def ensure_schema():
                     expires_at TEXT NOT NULL,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
+                CREATE TABLE IF NOT EXISTS yt_mcp_auth_codes (
+                    code_hash TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES yt_oauth_sessions(session_id) ON DELETE CASCADE,
+                    client_id TEXT NOT NULL,
+                    redirect_uri TEXT NOT NULL,
+                    code_challenge TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    resource TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS yt_oauth_sessions_user_idx
                     ON yt_oauth_sessions(user_id);
+                CREATE INDEX IF NOT EXISTS yt_mcp_auth_codes_expiry_idx
+                    ON yt_mcp_auth_codes(expires_at);
             """)
         else:
             conn.execute("""
@@ -154,7 +166,20 @@ def ensure_schema():
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS yt_mcp_auth_codes (
+                    code_hash TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES yt_oauth_sessions(session_id) ON DELETE CASCADE,
+                    client_id TEXT NOT NULL,
+                    redirect_uri TEXT NOT NULL,
+                    code_challenge TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    resource TEXT NOT NULL,
+                    expires_at TIMESTAMPTZ NOT NULL
+                )
+            """)
             conn.execute("CREATE INDEX IF NOT EXISTS yt_oauth_sessions_user_idx ON yt_oauth_sessions(user_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS yt_mcp_auth_codes_expiry_idx ON yt_mcp_auth_codes(expires_at)")
 
 
 def save_user(user_id, email, name, picture, channels, refresh_token=None):
@@ -314,6 +339,44 @@ def update_channels(sid, channels):
                     WHERE session_id=%s AND expires_at>NOW()
                 )
             """, (Jsonb(channels), sid))
+
+
+def create_mcp_auth_code(code, session_id, client_id, redirect_uri, code_challenge, scope, resource):
+    with _connection() as conn:
+        if _is_sqlite():
+            conn.execute("DELETE FROM yt_mcp_auth_codes WHERE expires_at < datetime('now')")
+            conn.execute("""
+                INSERT INTO yt_mcp_auth_codes
+                    (code_hash,session_id,client_id,redirect_uri,code_challenge,scope,resource,expires_at)
+                VALUES (?,?,?,?,?,?,?,datetime('now','+5 minutes'))
+            """, (_hash(code), session_id, client_id, redirect_uri, code_challenge, scope, resource))
+        else:
+            conn.execute("DELETE FROM yt_mcp_auth_codes WHERE expires_at < NOW()")
+            conn.execute("""
+                INSERT INTO yt_mcp_auth_codes
+                    (code_hash,session_id,client_id,redirect_uri,code_challenge,scope,resource,expires_at)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,NOW()+INTERVAL '5 minutes')
+            """, (_hash(code), session_id, client_id, redirect_uri, code_challenge, scope, resource))
+
+
+def consume_mcp_auth_code(code):
+    digest = _hash(code)
+    with _connection() as conn:
+        if _is_sqlite():
+            row = conn.execute("""
+                SELECT session_id,client_id,redirect_uri,code_challenge,scope,resource
+                FROM yt_mcp_auth_codes
+                WHERE code_hash=? AND expires_at>datetime('now')
+            """, (digest,)).fetchone()
+            if row:
+                conn.execute("DELETE FROM yt_mcp_auth_codes WHERE code_hash=?", (digest,))
+        else:
+            row = conn.execute("""
+                DELETE FROM yt_mcp_auth_codes
+                WHERE code_hash=%s AND expires_at>NOW()
+                RETURNING session_id,client_id,redirect_uri,code_challenge,scope,resource
+            """, (digest,)).fetchone()
+    return dict(row) if row else None
 
 
 def delete_session(sid):
