@@ -3,79 +3,144 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#111318">
-  <meta name="description" content="Sign in securely and connect your YouTube channel.">
-  <title>YouTube Agent — Connect your channel</title>
+  <meta name="theme-color" content="#080b16">
+  <meta name="description" content="Connect your Google account and open your YouTube Agent channel workspace.">
+  <title>YouTube Agent — Your channel workspace</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/styles.css">
   <script src="/config.js"></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <div class="page-glow page-glow-one" aria-hidden="true"></div>
-  <div class="page-glow page-glow-two" aria-hidden="true"></div>
+  <a class="skip-link" href="#mainContent">Skip to content</a>
+  <div class="ambient ambient-a" aria-hidden="true"></div>
+  <div class="ambient ambient-b" aria-hidden="true"></div>
+  <div class="ambient ambient-c" aria-hidden="true"></div>
+  <div class="grid-glow" aria-hidden="true"></div>
+  <div class="noise" aria-hidden="true"></div>
+
   <div class="app-shell">
     <header class="topbar">
       <a class="brand" href="/" aria-label="YouTube Agent home">
         <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24"><path d="M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.6 12 3.6 12 3.6s-7.5 0-9.4.5A3 3 0 0 0 .5 6.2 31 31 0 0 0 0 12a31 31 0 0 0 .5 5.8 3 3 0 0 0 2.1 2.1c1.9.5 9.4.5 9.4.5s7.5 0 9.4-.5a3 3 0 0 0 2.1-2.1A31 31 0 0 0 24 12a31 31 0 0 0-.5-5.8ZM9.6 15.6V8.4L16 12l-6.4 3.6Z"/></svg>
+          <svg viewBox="0 0 32 32"><path d="M27.4 9.1a3.6 3.6 0 0 0-2.5-2.5C22.7 6 16 6 16 6s-6.7 0-8.9.6a3.6 3.6 0 0 0-2.5 2.5A37 37 0 0 0 4 16a37 37 0 0 0 .6 6.9 3.6 3.6 0 0 0 2.5 2.5C9.3 26 16 26 16 26s6.7 0 8.9-.6a3.6 3.6 0 0 0 2.5-2.5A37 37 0 0 0 28 16a37 37 0 0 0-.6-6.9ZM13 20.5v-9l8 4.5-8 4.5Z"/></svg>
         </span>
-        <span class="brand-name">YouTube Agent</span>
+        <span class="brand-copy">youtube<span>agent</span></span>
       </a>
-      <div class="topbar-note"><span class="status-dot"></span> SECURE GOOGLE CONNECTION</div>
+      <div class="topbar-right">
+        <span class="topbar-label">YOUR CREATOR WORKSPACE</span>
+        <span class="topbar-divider" aria-hidden="true"></span>
+        <span class="secure-pill"><span class="status-dot"></span> SECURE SIGN-IN</span>
+      </div>
     </header>
 
-    <main>
+    <main id="mainContent">
       <section id="loginPanel" class="login-panel">
-        <div class="eyebrow"><span class="eyebrow-line"></span> YOUR CHANNEL WORKSPACE</div>
-        <h1>Connect your<br><span>YouTube channel.</span></h1>
-        <p class="intro">Sign in with Google and approve read-only YouTube access. Your channel will appear here after permission is granted.</p>
+        <div class="hero-copy">
+          <div class="eyebrow"><span class="eyebrow-spark"></span> YOUR CHANNEL. YOUR CONTROL.</div>
+          <h1>Make your next<br>move <span class="gradient-text">count.</span></h1>
+          <p class="intro">Bring your YouTube channel into one focused workspace. Connect your Google account to get started.</p>
 
-        <div class="permission-card">
-          <div class="permission-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5.2 3.4 9.2 8 11 4.6-1.8 8-5.8 8-11V5l-8-3Zm0 3.1 5 1.9v4c0 3.7-2.1 6.8-5 8.4-2.9-1.6-5-4.7-5-8.4V7l5-1.9Zm-1.1 9.7-2-2 1.4-1.4 1.1 1.1 2.4-2.4 1.4 1.4-3.8 3.8Z"/></svg>
+          <div class="hero-points" aria-label="Workspace features">
+            <div class="hero-point">
+              <span class="point-icon point-icon-violet" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M4 19V5m0 14h16M8 15v-4m4 4V7m4 8v-6m4 6V4"/></svg>
+              </span>
+              <span><strong>Channel snapshot</strong><small>Your channel at a glance</small></span>
+            </div>
+            <div class="hero-point">
+              <span class="point-icon point-icon-cyan" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/></svg>
+              </span>
+              <span><strong>Fast connection</strong><small>A secure Google sign-in flow</small></span>
+            </div>
+            <div class="hero-point">
+              <span class="point-icon point-icon-pink" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M12 3 4.5 6v5.5c0 4.3 3.1 7.8 7.5 9.5 4.4-1.7 7.5-5.2 7.5-9.5V6L12 3Z"/><path d="m9 12 2 2 4-4"/></svg>
+              </span>
+              <span><strong>Permission clarity</strong><small>Review access with Google</small></span>
+            </div>
           </div>
-          <div>
-            <strong>Read-only YouTube permission</strong>
-            <span>View your channel details. No uploads, edits, or deletions.</span>
+
+          <div class="preview-wrap" aria-hidden="true">
+            <div class="preview-orbit"></div>
+            <div class="preview-card glass-surface">
+              <div class="preview-topline"><span class="preview-live"><i></i> WORKSPACE PREVIEW</span><span class="preview-menu">•••</span></div>
+              <div class="preview-heading">Your channel, <span>in focus.</span></div>
+              <div class="preview-chart">
+                <div class="chart-bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+                <div class="chart-line"></div>
+              </div>
+              <div class="preview-foot"><span>BUILT AROUND YOUR CHANNEL</span><span class="preview-arrow">↗</span></div>
+            </div>
+            <span class="float-chip float-chip-one"><span class="chip-glow"></span> Creator-focused</span>
+            <span class="float-chip float-chip-two">✦ &nbsp; Stay in flow</span>
           </div>
         </div>
 
-        <button id="connectBtn" class="google-button" type="button">
-          <span class="google-g" aria-hidden="true">G</span>
-          <span id="connectLabel">Continue with Google</span>
-          <svg class="button-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
-        </button>
-        <p class="fine-print">Google login and secure token storage are handled by Render. OAuth secrets never enter this page.</p>
+        <aside class="connect-card glass-surface">
+          <div class="card-orb" aria-hidden="true"></div>
+          <div class="card-top">
+            <div class="card-kicker">GET STARTED <span>01 / 02</span></div>
+            <div class="step-track"><i></i><i></i></div>
+          </div>
+          <div class="card-icon" aria-hidden="true">
+            <svg viewBox="0 0 32 32"><path d="M27.4 9.1a3.6 3.6 0 0 0-2.5-2.5C22.7 6 16 6 16 6s-6.7 0-8.9.6a3.6 3.6 0 0 0-2.5 2.5A37 37 0 0 0 4 16a37 37 0 0 0 .6 6.9 3.6 3.6 0 0 0 2.5 2.5C9.3 26 16 26 16 26s6.7 0 8.9-.6a3.6 3.6 0 0 0 2.5-2.5A37 37 0 0 0 28 16a37 37 0 0 0-.6-6.9ZM13 20.5v-9l8 4.5-8 4.5Z"/></svg>
+          </div>
+          <p class="card-overline">LET'S GET YOU CONNECTED</p>
+          <h2>Welcome<br>to your <span>next level.</span></h2>
+          <p class="card-description">Sign in with Google to link your account. Google will display the requested permissions before you approve access.</p>
 
-        <div class="backend-statuses" aria-live="polite">
-          <div><span id="oauthStatusDot" class="mini-dot pending"></span><span>OAuth backend</span><strong id="oauthStatusText">Checking</strong></div>
-          <div><span id="agentStatusDot" class="mini-dot pending"></span><span>YouTube Agent backend</span><strong id="agentStatusText">Checking</strong></div>
-        </div>
+          <div class="google-account-hint">
+            <span class="google-account-icon" aria-hidden="true">
+              <svg viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5Z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.88c-.58 2.96-2.24 5.48-4.7 7.18l7.2 5.59c4.2-3.87 6.6-9.57 6.6-17.24Z"/><path fill="#FBBC05" d="M10.53 28.59a14.4 14.4 0 0 1 0-9.18l-7.98-6.19a23.9 23.9 0 0 0 0 21.56l7.98-6.19Z"/><path fill="#34A853" d="M24 48c6.47 0 11.9-2.13 15.87-5.79l-7.2-5.59c-1.99 1.34-4.54 2.13-8.67 2.13-6.26 0-11.57-4.22-13.46-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48Z"/></svg>
+            </span>
+            <span><strong>Continue with your Google account</strong><small>Google securely handles the sign-in step</small></span>
+            <span class="hint-arrow">↗</span>
+          </div>
+
+          <button id="connectBtn" class="google-button" type="button">
+            <span class="google-g" aria-hidden="true">
+              <svg viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5Z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.88c-.58 2.96-2.24 5.48-4.7 7.18l7.2 5.59c4.2-3.87 6.6-9.57 6.6-17.24Z"/><path fill="#FBBC05" d="M10.53 28.59a14.4 14.4 0 0 1 0-9.18l-7.98-6.19a23.9 23.9 0 0 0 0 21.56l7.98-6.19Z"/><path fill="#34A853" d="M24 48c6.47 0 11.9-2.13 15.87-5.79l-7.2-5.59c-1.99 1.34-4.54 2.13-8.67 2.13-6.26 0-11.57-4.22-13.46-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48Z"/></svg>
+            </span>
+            <span id="connectLabel">Continue with Google</span>
+            <span class="button-arrow" aria-hidden="true">↗</span>
+          </button>
+          <p class="fine-print">You’ll review permissions on Google’s secure consent screen. You can cancel there at any time.</p>
+
+          <div class="card-divider"></div>
+          <div class="backend-heading"><span>LIVE SYSTEM STATUS</span><span class="status-pulse"></span></div>
+          <div class="backend-statuses" aria-live="polite">
+            <div class="backend-row"><span class="backend-symbol" aria-hidden="true">◈</span><span class="backend-name">OAuth service</span><span id="oauthStatusDot" class="mini-dot pending"></span><strong id="oauthStatusText">Checking</strong></div>
+            <div class="backend-row"><span class="backend-symbol" aria-hidden="true">⌘</span><span class="backend-name">Agent service</span><span id="agentStatusDot" class="mini-dot pending"></span><strong id="agentStatusText">Checking</strong></div>
+          </div>
+        </aside>
       </section>
 
-      <section id="channelPanel" class="channel-panel" hidden>
+      <section id="channelPanel" class="channel-panel glass-surface" hidden>
+        <div class="channel-panel-glow" aria-hidden="true"></div>
         <div class="connected-heading">
           <div>
-            <div class="eyebrow"><span class="eyebrow-line"></span> CONNECTION ACTIVE</div>
-            <h1>Your channel<span class="heading-period">.</span></h1>
+            <div class="eyebrow"><span class="eyebrow-spark"></span> CONNECTION ACTIVE</div>
+            <h1>Your channel<span class="gradient-text">.</span></h1>
+            <p class="channel-intro">Your YouTube workspace is ready. Here’s the latest channel snapshot.</p>
           </div>
           <div class="connected-badge"><span class="status-dot"></span> CONNECTED</div>
         </div>
         <div class="account-bar">
           <img id="accountAvatar" class="account-avatar" alt="" hidden>
-          <div class="account-copy">
-            <strong id="accountName">Google account</strong>
-            <span id="accountEmail"></span>
-          </div>
-          <button id="disconnectBtn" class="text-button" type="button">Disconnect</button>
+          <div class="account-copy"><strong id="accountName">Google account</strong><span id="accountEmail"></span></div>
+          <button id="disconnectBtn" class="text-button" type="button">Disconnect <span aria-hidden="true">↗</span></button>
         </div>
-        <div class="section-caption">YOUTUBE CHANNELS</div>
+        <div class="section-caption"><span></span> YOUR YOUTUBE CHANNELS</div>
         <div id="channelsGrid" class="channels-grid" aria-live="polite"></div>
         <div class="channel-actions">
           <span id="lastUpdated" class="last-updated"></span>
           <button id="refreshBtn" class="secondary-button" type="button">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5m-4-1a7 7 0 0 1 12-4l3 3M4 13l3 3a7 7 0 0 0 12-4"/></svg>
-            Refresh channel
+            Refresh channel <span aria-hidden="true">↗</span>
           </button>
         </div>
       </section>
@@ -83,8 +148,8 @@
     </main>
 
     <footer class="footer">
-      <span>YOUTUBE AGENT</span>
-      <span>GOOGLE OAUTH · READ-ONLY CHANNEL VIEW</span>
+      <span class="footer-brand"><span class="footer-mark">▶</span> YOUTUBE AGENT</span>
+      <span>MADE FOR YOUR NEXT CREATOR MOVE <i></i> GOOGLE SIGN-IN</span>
     </footer>
   </div>
 </body>
