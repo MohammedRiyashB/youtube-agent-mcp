@@ -55,6 +55,9 @@ def main() -> None:
         require(health.status_code == 200, f"health endpoint failed: {health.status_code}")
         health_data = health.json()
         require(health_data.get("oauth_storage_ready") is True, "health does not report persistent OAuth store ready")
+        require(health_data.get("google_oauth_configured") is True, "health does not report Google OAuth configured")
+        require(health_data.get("google_redirect_uri_configured") is True, "health does not report Google callback URL configured")
+        require(isinstance(health_data.get("blockers"), list), "health readiness blockers must be a list")
 
         auth_meta_response = http.get("/.well-known/oauth-authorization-server")
         require(auth_meta_response.status_code == 200, "OAuth server discovery endpoint failed")
