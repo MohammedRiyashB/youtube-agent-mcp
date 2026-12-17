@@ -30,7 +30,7 @@ ISSUER = (os.getenv("MCP_PUBLIC_BASE_URL") or "https://youtube-agent-mcp-oauth-s
 MCP_RESOURCE = (os.getenv("MCP_RESOURCE_URL") or (ISSUER + "/mcp")).strip()
 FRONTEND = (os.getenv("FRONTEND_URL") or "https://mcpagent.web.app").strip().rstrip("/")
 GOOGLE_SCOPE = "openid email profile https://www.googleapis.com/auth/youtube.readonly"
-MCP_SCOPES = {"openid", "email", "profile", "youtube.readonly"}
+MCP_SCOPES = {"youtube.readonly"}
 SESSION_MAX_AGE = 30 * 24 * 60 * 60
 ACCESS_MAX_AGE = 60 * 60
 SKILLS_ROOT = Path(os.getenv("YOUTUBE_SKILLS_DIR") or (Path(__file__).resolve().parent / "vendor" / "youtube-agent-skill"))
@@ -330,7 +330,7 @@ def healthz():
         "google_redirect_uri": google_redirect_uri(),
         "mcp_endpoint": MCP_RESOURCE,
         "oauth_metadata": ISSUER + "/.well-known/oauth-authorization-server",
-        "cimd_supported": True,
+        "cimd_supported": False,
         "dcr_supported": True,
         "skills_installed": skill_count,
         "registered_tools": len(mcp._tool_manager.list_tools()),
@@ -505,7 +505,6 @@ def protected_resource_metadata():
 
 
 @app.get("/.well-known/oauth-authorization-server")
-@app.get("/.well-known/openid-configuration")
 def oauth_server_metadata():
     return authorization_metadata()
 
