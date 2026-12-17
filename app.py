@@ -528,9 +528,6 @@ def analytics_call(params: dict, subject: str | None = None):
 # Write actions are staged by MCP and executed only after an owner opens a one-time browser
 # approval page and submits its confirmation form. Tokens expire after 15 minutes and are
 # single-use. This state is intentionally in memory: a Render restart invalidates old links.
-_PENDING_APPROVALS: dict[str, dict[str, Any]] = {}
-
-
 def prepare_approval(action: str, payload: dict[str, Any], preview: dict[str, Any]) -> dict[str, Any]:
     subject = current_subject()
     if not subject:
@@ -697,13 +694,34 @@ def get_public_channel_recent_videos(channel_id: str, max_results: int = 20) -> 
 
 
 # ---------- authenticated channel, analytics and comments ----------
-@mcp.tool()
+@mcp.tool(meta={"securitySchemes": [{"type": "oauth2", "scopes": ["ytagent"]}], "openai/profile": True})
+@require_user_auth
+def get_my_youtube_profile() -> dict:
+    """Return the stable identity and display details for the connected Google account."""
+    subject = current_subject()
+    account = oauth_store.get_google_user(subject) if subject else None
+    if not account:
+        raise RuntimeError("No linked Google account exists for this ChatGPT connection.")
+    channels = api_call("channels", {"part": "snippet", "mine": "true"}, subject=subject).get("items", [])
+    channel_name = channels[0].get("snippet", {}).get("title", "") if channels else ""
+    display_name = channel_name or account.get("email") or "YouTube account"
+    return {
+        "id": subject,
+        "name": display_name,
+        "email": account.get("email", ""),
+        "nickname": display_name,
+    }
+
+
+@mcp.tool(meta={"securitySchemes": [{"type": "oauth2", "scopes": ["ytagent"]}]})
+@require_user_auth
 def get_my_youtube_channel() -> dict:
     """Read the OAuth-connected YouTube channel. Requires YOUTUBE_REFRESH_TOKEN."""
     return api_call("channels", {"part": "snippet,statistics,contentDetails", "mine": "true"})
 
 
-@mcp.tool()
+@mcp.tool(meta={"securitySchemes": [{"type": "oauth2", "scopes": ["ytagent"]}]})
+@require_user_auth
 def get_my_recent_youtube_videos(max_results: int = 20) -> dict:
     """Read recent uploads from the authenticated channel. Requires YOUTUBE_REFRESH_TOKEN."""
     c = api_call("channels", {"part": "contentDetails", "mine": "true"}).get("items", [])
@@ -714,7 +732,8 @@ def get_my_recent_youtube_videos(max_results: int = 20) -> dict:
     return api_call("videos", {"part": "snippet,statistics,contentDetails,status", "id": ",".join(ids)}) if ids else {"items": []}
 
 
-@mcp.tool()
+@mcp.tool(meta={"securitySchemes": [{"type": "oauth2", "scopes": ["ytagent"]}]})
+@require_user_auth
 def get_my_channel_analytics(start_date: str, end_date: str) -> dict:
     """Read channel-level YouTube Analytics totals by day. Dates must be YYYY-MM-DD."""
     date_range(start_date, end_date)
@@ -723,7 +742,8 @@ def get_my_channel_analytics(start_date: str, end_date: str) -> dict:
         "dimensions": "day", "sort": "day"})
 
 
-@mcp.tool()
+@mcp.tool(meta={"securitySchemes": [{"type": "oauth2", "scopes": ["ytagent"]}]})
+@require_user_auth
 def get_video_analytics(video_id: str, start_date: str, end_date: str) -> dict:
     """Read video-level views, watch time, average duration/percentage, and subscriber changes."""
     date_range(start_date, end_date)
@@ -732,7 +752,8 @@ def get_video_analytics(video_id: str, start_date: str, end_date: str) -> dict:
         "filters": f"video=={video_id}", "dimensions": "day", "sort": "day"})
 
 
-@mcp.tool()
+@mcp.tool(meta={"securitySchemes": [{"type": "oauth2", "scopes": ["ytagent"]}]})
+@require_user_auth
 def get_video_audience_retention(video_id: str, start_date: str, end_date: str) -> dict:
     """Fetch YouTube's audienceWatchRatio and relativeRetentionPerformance by elapsed-video-time ratio."""
     date_range(start_date, end_date)
@@ -741,13 +762,15 @@ def get_video_audience_retention(video_id: str, start_date: str, end_date: str) 
         "dimensions": "elapsedVideoTimeRatio", "sort": "elapsedVideoTimeRatio"})
 
 
-@mcp.tool()
+@mcp.tool(meta={"securitySchemes": [{"type": "oauth2", "scopes": ["ytagent"]}]})
+@require_user_auth
 def list_video_comments(video_id: str, max_results: int = 30) -> dict:
     """Read recent public comments on an owned video. Requires YouTube OAuth."""
     return api_call("commentThreads", {"part": "snippet,replies", "videoId": video_id, "maxResults": max(1, min(max_results, 100)), "order": "time", "textFormat": "plainText"})
 
 
-@mcp.tool()
+@mcp.tool(meta={"securitySchemes": [{"type": "oauth2", "scopes": ["ytagent"]}]})
+@require_user_auth
 def prepare_youtube_comment_reply(parent_comment_id: str, reply_text: str) -> dict:
     """Prepare a YouTube comment reply. Returns a one-time browser approval link; does not post yet."""
     text = reply_text.strip()
@@ -759,7 +782,8 @@ def prepare_youtube_comment_reply(parent_comment_id: str, reply_text: str) -> di
         "reply_text": text})
 
 
-@mcp.tool()
+@mcp.tool(meta={"securitySchemes": [{"type": "oauth2", "scopes": ["ytagent"]}]})
+@require_user_auth
 def prepare_my_video_metadata_update(video_id: str, title: str = "", description: str = "", tags: Optional[list[str]] = None,
                                      category_id: str = "", privacy_status: str = "") -> dict:
     """Prepare a video metadata/privacy edit. Returns a one-time browser approval link; does not edit yet."""
@@ -836,7 +860,8 @@ def perform_youtube_upload(payload: dict[str, Any], subject: str) -> dict:
                     "note": "The upload was submitted to YouTube. Check processing status in YouTube Studio."}
 
 
-@mcp.tool()
+@mcp.tool(meta={"securitySchemes": [{"type": "oauth2", "scopes": ["ytagent"]}]})
+@require_user_auth
 def prepare_youtube_video_upload(video_url: str, title: str, description: str = "", tags: Optional[list[str]] = None,
                                  category_id: str = "22", privacy_status: str = "private") -> dict:
     """Prepare a video upload from a direct public HTTPS file URL. Returns a browser approval link; nothing uploads yet. Private by default; max 350 MB on Free Render."""
@@ -925,3 +950,33 @@ app.router.routes.insert(2, Route("/oauth/login/callback", mcp_oauth_login_callb
 app.router.routes.insert(3, Route("/approve/{token}", approve_action, methods=["GET", "POST"]))
 app.router.routes.insert(4, Route("/oauth/youtube/start", oauth_start, methods=["GET"]))
 app.router.routes.insert(5, Route("/oauth/youtube/callback", oauth_callback, methods=["GET"]))
+
+# Per-tool security metadata enables anonymous public research alongside OAuth-only channel tools.
+OAUTH_ONLY_SECURITY_SCHEMES = [{"type": "oauth2", "scopes": ["ytagent"]}]
+NOAUTH_SECURITY_SCHEMES = [{"type": "noauth"}]
+PRIVATE_TOOL_NAMES = {
+    "get_my_youtube_profile",
+    "get_my_youtube_channel",
+    "get_my_recent_youtube_videos",
+    "get_my_channel_analytics",
+    "get_video_analytics",
+    "get_video_audience_retention",
+    "list_video_comments",
+    "prepare_youtube_comment_reply",
+    "prepare_my_video_metadata_update",
+    "prepare_youtube_video_upload",
+}
+
+
+@mcp._mcp_server.list_tools()
+async def _list_tools_with_security_schemes():
+    listed = await mcp.list_tools()
+    result = []
+    for tool in listed:
+        schemes = OAUTH_ONLY_SECURITY_SCHEMES if tool.name in PRIVATE_TOOL_NAMES else NOAUTH_SECURITY_SCHEMES
+        meta = dict(tool.meta or {})
+        meta["securitySchemes"] = schemes
+        if tool.name == "get_my_youtube_profile":
+            meta["openai/profile"] = True
+        result.append(tool.model_copy(update={"meta": meta, "securitySchemes": schemes}))
+    return result
