@@ -8,7 +8,7 @@ from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from pydantic import BaseModel
 import oauth_store
 
-APP = FastAPI(title="YouTube Agent OAuth Backend", version="1.0.0")
+app = FastAPI(title="YouTube Agent OAuth Backend", version="1.0.0")
 SCOPE = "openid email profile https://www.googleapis.com/auth/youtube.readonly"
 SESSION_AGE = 30 * 24 * 60 * 60
 
@@ -33,24 +33,24 @@ def redirect_uri():
 from urllib.parse import urlsplit
 frontend = urlsplit(frontend_url())
 allowed = {frontend.scheme + "://" + frontend.netloc, "https://mcpagent.web.app", "https://mcpagent.firebaseapp.com"}
-APP.add_middleware(CORSMiddleware, allow_origins=sorted(x for x in allowed if x != "://"), allow_methods=["GET", "POST", "OPTIONS"], allow_headers=["Authorization", "Content-Type"])
+app.add_middleware(CORSMiddleware, allow_origins=sorted(x for x in allowed if x != "://"), allow_methods=["GET", "POST", "OPTIONS"], allow_headers=["Authorization", "Content-Type"])
 
-@APP.on_event("startup")
+@app.on_event("startup")
 def startup():
     try:
         oauth_store.ensure_schema()
-        APP.state.db_ready = True
+        app.state.db_ready = True
     except Exception as exc:
-        APP.state.db_ready = False
+        app.state.db_ready = False
         print("OAuth database initialization failed:", type(exc).__name__)
 
-@APP.get("/")
+@app.get("/")
 def root():
     return {"service": "youtube-agent-oauth", "login": "/oauth/youtube/login", "health": "/healthz"}
 
-@APP.get("/healthz")
+@app.get("/healthz")
 def healthz():
-    return {"ok": True, "service": "youtube-agent-oauth", "database_ready": bool(getattr(APP.state, "db_ready", False)), "oauth_ready": bool(client_id() and client_secret() and redirect_uri() and os.getenv("APP_SECRET"))}
+    return {"ok": True, "service": "youtube-agent-oauth", "database_ready": bool(getattr(app.state, "db_ready", False)), "oauth_ready": bool(client_id() and client_secret() and redirect_uri() and os.getenv("APP_SECRET"))}
 
 def begin_login():
     if not client_id() or not client_secret() or not redirect_uri():
@@ -63,11 +63,11 @@ def begin_login():
     }
     return RedirectResponse("https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(params), status_code=302)
 
-@APP.get("/oauth/youtube/login")
+@app.get("/oauth/youtube/login")
 def youtube_login():
     return begin_login()
 
-@APP.get("/oauth/youtube/start")
+@app.get("/oauth/youtube/start")
 def youtube_start():
     return begin_login()
 
@@ -88,7 +88,7 @@ def get_channels(token):
         raise RuntimeError("This Google account has no YouTube channel available. Choose the Google account that owns your channel.")
     return channels
 
-@APP.get("/oauth/youtube/callback")
+@app.get("/oauth/youtube/callback")
 def youtube_callback(code: str = "", state: str = "", error: str = ""):
     if error:
         return frontend_error("Google authorization was not completed: " + error)
@@ -147,7 +147,7 @@ def authenticated_user(authorization):
 def public_profile(user):
     return {"name": user.get("name") or "Google account", "email": user.get("email") or "", "picture": user.get("picture") or ""}
 
-@APP.post("/oauth/youtube/exchange")
+@app.post("/oauth/youtube/exchange")
 def exchange_code(body: ExchangeBody):
     uid = oauth_store.consume_code(body.code.strip())
     if not uid:
@@ -158,12 +158,12 @@ def exchange_code(body: ExchangeBody):
         raise HTTPException(status_code=500, detail="The login session could not be created.")
     return {"session_token": serializer("yt-session").dumps({"sid": sid}), "expires_in": SESSION_AGE, "profile": public_profile(user), "channels": user.get("channels") or []}
 
-@APP.get("/api/youtube/channel")
+@app.get("/api/youtube/channel")
 def channel(authorization: str = Header(default="")):
     _, user = authenticated_user(authorization)
     return {"profile": public_profile(user), "channels": user.get("channels") or []}
 
-@APP.post("/api/youtube/refresh")
+@app.post("/api/youtube/refresh")
 def refresh(authorization: str = Header(default="")):
     sid, user = authenticated_user(authorization)
     refresh_token = oauth_store.get_refresh_token(sid)
@@ -181,7 +181,7 @@ def refresh(authorization: str = Header(default="")):
     user = oauth_store.get_session_user(sid)
     return {"profile": public_profile(user), "channels": channels}
 
-@APP.post("/oauth/youtube/logout")
+@app.post("/oauth/youtube/logout")
 def logout(authorization: str = Header(default="")):
     if authorization.lower().startswith("bearer "):
         try:
