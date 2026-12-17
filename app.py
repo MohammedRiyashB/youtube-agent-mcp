@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 from datetime import date, timedelta
+from functools import wraps
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlencode, urlparse
@@ -33,6 +34,10 @@ from mcp.server.auth.provider import (
 )
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.types import CallToolResult, TextContent
+from cryptography.fernet import Fernet, InvalidToken
+import oauth_store
 
 ROOT = Path(__file__).resolve().parent
 SKILLS = ROOT / "skills"
@@ -60,31 +65,23 @@ def public_base_url() -> str:
 
 
 class PersonalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, RefreshToken, AccessToken]):
-    """Single-owner OAuth provider for this personal MCP service.
+    """Multi-user MCP OAuth provider. Google identity is the resource-owner subject."""
 
-    Access tokens are stateless HMAC-signed tokens, so Render free-instance restarts do not
-    invalidate an already connected ChatGPT client. Short-lived authorization codes and DCR
-    client registrations remain in memory; reconnect after service resets if an OAuth handshake
-    was interrupted. Access tokens expire after one year; reconnect after expiry.
-    """
     def __init__(self):
-        self.clients: dict[str, OAuthClientInformationFull] = {}
-        self.codes: dict[str, AuthorizationCode] = {}
-        self.pending: dict[str, dict[str, Any]] = {}
-        self.revoked: set[str] = set()
-        self.login_callback = public_base_url() + "/oauth/login/callback"
+        self.login_callback = public_base_url() + "/oauth/youtube/callback"
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
-        return self.clients.get(client_id)
+        raw = oauth_store.get_client(client_id)
+        return OAuthClientInformationFull.model_validate_json(raw) if raw else None
 
     async def register_client(self, client_info: OAuthClientInformationFull):
         if not client_info.client_id:
             raise ValueError("Missing OAuth client_id")
-        self.clients[client_info.client_id] = client_info
+        oauth_store.save_client(client_info.client_id, client_info.model_dump_json())
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         state = params.state or secrets.token_urlsafe(24)
-        self.pending[state] = {
+        pending = {
             "redirect_uri": str(params.redirect_uri),
             "code_challenge": params.code_challenge,
             "redirect_uri_provided_explicitly": bool(params.redirect_uri_provided_explicitly),
@@ -93,47 +90,63 @@ class PersonalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, 
             "scopes": list(params.scopes or ["ytagent"]),
             "created": time.time(),
         }
-        return self.login_callback.rsplit("/", 1)[0] + "?" + urlencode({"state": state})
+        oauth_store.save_pending(state, pending, time.time() + 600)
+        return public_base_url() + "/oauth/login?" + urlencode({"state": state})
 
-    async def get_login_page(self, state: str) -> HTMLResponse:
-        pending = self.pending.get(state)
-        if not pending or time.time() - pending["created"] > 600:
-            raise HTTPException(400, "Login state expired. Restart the ChatGPT connection flow.")
-        safe_state = html.escape(state, quote=True)
-        return HTMLResponse(f"""<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'>
-        <title>YouTube Agent sign-in</title><main style='font:16px system-ui;max-width:440px;margin:48px auto;padding:24px'>
-        <h2>Sign in to YouTube Agent</h2><p>Enter the private login credentials configured in your Render environment. This unlocks the MCP tools; it is separate from Google/YouTube linking.</p>
-        <form action='/oauth/login/callback' method='post'><input type='hidden' name='state' value='{safe_state}'>
-        <p><label>Username<br><input name='username' autocomplete='username' required style='width:100%;padding:12px'></label></p>
-        <p><label>Password<br><input type='password' name='password' autocomplete='current-password' required style='width:100%;padding:12px'></label></p>
-        <button style='padding:12px 20px'>Authorize YouTube Agent</button></form></main>""")
+    def google_authorize_url(self, chat_state: str) -> str:
+        if not oauth_store.get_pending(chat_state):
+            raise HTTPException(400, "ChatGPT authorization state expired. Restart Connect account.")
+        require_env("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "APP_SECRET")
+        redirect_uri = get_redirect_uri()
+        if not redirect_uri:
+            raise RuntimeError("Set GOOGLE_REDIRECT_URI in Render.")
+        google_state = secrets.token_urlsafe(32)
+        oauth_store.save_google_flow(google_state, chat_state, time.time() + 600)
+        scopes = [
+            "openid",
+            "email",
+            "https://www.googleapis.com/auth/youtube.readonly",
+            "https://www.googleapis.com/auth/yt-analytics.readonly",
+            "https://www.googleapis.com/auth/youtube.force-ssl",
+            "https://www.googleapis.com/auth/youtube.upload",
+        ]
+        params = {
+            "client_id": env("GOOGLE_CLIENT_ID"),
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": " ".join(scopes),
+            "access_type": "offline",
+            "prompt": "select_account consent",
+            "include_granted_scopes": "true",
+            "state": google_state,
+        }
+        return GOOGLE_AUTH + "?" + urlencode(params)
 
-    async def handle_login_callback(self, request: Request) -> Response:
-        form = await request.form()
-        username, password, state = form.get("username"), form.get("password"), form.get("state")
-        if not all(isinstance(x, str) and x for x in (username, password, state)):
-            raise HTTPException(400, "Missing login fields")
-        require_env("MCP_LOGIN_USERNAME", "MCP_LOGIN_PASSWORD", "APP_SECRET")
-        if not hmac.compare_digest(username, env("MCP_LOGIN_USERNAME")) or not hmac.compare_digest(password, env("MCP_LOGIN_PASSWORD")):
-            raise HTTPException(401, "Incorrect YouTube Agent login")
-        pending = self.pending.pop(state, None)
-        if not pending or time.time() - pending["created"] > 600:
-            raise HTTPException(400, "Login state expired. Restart the ChatGPT connection flow.")
+    async def finish_google_login(self, chat_state: str, subject: str) -> Response:
+        pending = oauth_store.consume_pending(chat_state)
+        if not pending:
+            raise HTTPException(400, "ChatGPT login state expired or already used. Reconnect the account.")
         code = "ytac_" + secrets.token_urlsafe(32)
         auth_code = AuthorizationCode(
-            code=code, client_id=pending["client_id"], redirect_uri=AnyHttpUrl(pending["redirect_uri"]),
+            code=code,
+            client_id=pending["client_id"],
+            redirect_uri=AnyHttpUrl(pending["redirect_uri"]),
             redirect_uri_provided_explicitly=pending["redirect_uri_provided_explicitly"],
-            expires_at=time.time() + 300, scopes=pending["scopes"],
-            code_challenge=pending["code_challenge"], resource=pending["resource"], subject="channel-owner",
+            expires_at=time.time() + 300,
+            scopes=pending["scopes"],
+            code_challenge=pending["code_challenge"],
+            resource=pending["resource"],
+            subject=subject,
         )
-        self.codes[code] = auth_code
-        return RedirectResponse(construct_redirect_uri(pending["redirect_uri"], code=code, state=state), status_code=302)
+        oauth_store.save_code(code, json.loads(auth_code.model_dump_json()), auth_code.expires_at)
+        return RedirectResponse(
+            construct_redirect_uri(pending["redirect_uri"], code=code, state=chat_state),
+            status_code=302,
+        )
 
     async def load_authorization_code(self, client: OAuthClientInformationFull, authorization_code: str) -> AuthorizationCode | None:
-        item = self.codes.get(authorization_code)
-        if not item or item.expires_at < time.time() or item.client_id != client.client_id:
-            return None
-        return item
+        # The one-time exchange below consumes the code only after the SDK validates PKCE.
+        return None
 
     def _sign_access_token(self, claims: dict[str, Any]) -> str:
         payload = base64.urlsafe_b64encode(json.dumps(claims, separators=(",", ":")).encode()).decode().rstrip("=")
@@ -144,47 +157,100 @@ class PersonalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, 
         try:
             payload, signature = token.split(".", 1)
             expected = hmac.new(env("APP_SECRET").encode(), payload.encode(), hashlib.sha256).hexdigest()
-            if not hmac.compare_digest(expected, signature): return None
+            if not hmac.compare_digest(expected, signature):
+                return None
             claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-            if claims.get("exp", 0) <= time.time() or claims.get("jti") in self.revoked: return None
+            if claims.get("exp", 0) <= time.time():
+                return None
+            if claims.get("jti") and oauth_store.is_access_jti_revoked(str(claims["jti"])):
+                return None
+            if claims.get("iss") != public_base_url():
+                return None
             return claims
         except Exception:
             return None
 
-    async def exchange_authorization_code(self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode) -> OAuthToken:
-        stored = self.codes.pop(authorization_code.code, None)
-        if not stored or stored.expires_at < time.time() or not client.client_id:
-            raise ValueError("Invalid or expired authorization code")
-        expires = int(time.time()) + 31536000
+    def _issue_tokens(self, client_id: str, subject: str, scopes: list[str], resource: str | None) -> OAuthToken:
+        now = int(time.time())
+        access_exp = now + 3600
+        jti = secrets.token_urlsafe(24)
         token = self._sign_access_token({
-            "sub": "channel-owner", "client_id": client.client_id,
-            "scope": " ".join(stored.scopes), "exp": expires,
-            "resource": stored.resource, "jti": secrets.token_urlsafe(18),
+            "iss": public_base_url(),
+            "sub": subject,
+            "client_id": client_id,
+            "scope": " ".join(scopes),
+            "exp": access_exp,
+            "aud": resource,
+            "resource": resource,
+            "jti": jti,
         })
-        return OAuthToken(access_token=token, token_type="Bearer", expires_in=31536000, scope=" ".join(stored.scopes))
+        refresh = "ytr_" + secrets.token_urlsafe(48)
+        refresh_exp = now + 90 * 24 * 3600
+        oauth_store.save_refresh_token(refresh, client_id, subject, scopes, resource, refresh_exp)
+        return OAuthToken(
+            access_token=token,
+            token_type="Bearer",
+            expires_in=3600,
+            scope=" ".join(scopes),
+            refresh_token=refresh,
+        )
+
+    async def exchange_authorization_code(self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode) -> OAuthToken:
+        raw = oauth_store.consume_code(authorization_code.code)
+        if not raw:
+            raise ValueError("Invalid, expired, or already-used authorization code.")
+        stored = AuthorizationCode.model_validate(raw)
+        if stored.expires_at < time.time() or stored.client_id != client.client_id or not stored.subject:
+            raise ValueError("Authorization code does not belong to this client or user.")
+        return self._issue_tokens(client.client_id, stored.subject, list(stored.scopes), stored.resource)
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         claims = self._decode_access_token(token)
-        if not claims: return None
-        return AccessToken(token=token, client_id=claims.get("client_id", "chatgpt"),
-            scopes=str(claims.get("scope", "")).split(), expires_at=int(claims["exp"]),
-            resource=claims.get("resource"), subject=claims.get("sub"), claims=claims)
+        if not claims:
+            return None
+        return AccessToken(
+            token=token,
+            client_id=claims.get("client_id", "chatgpt"),
+            scopes=str(claims.get("scope", "")).split(),
+            expires_at=int(claims["exp"]),
+            resource=claims.get("resource"),
+            subject=claims.get("sub"),
+            claims=claims,
+        )
 
     async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:
-        return None
+        row = oauth_store.get_refresh_token(refresh_token)
+        if not row or row["client_id"] != client.client_id:
+            return None
+        return RefreshToken(
+            token=refresh_token,
+            client_id=row["client_id"],
+            scopes=row["scopes"],
+            expires_at=int(row["expires_at"]),
+            resource=row["resource"],
+            subject=row["subject"],
+        )
 
     async def exchange_refresh_token(self, client: OAuthClientInformationFull, refresh_token: RefreshToken, scopes: list[str]) -> OAuthToken:
-        raise NotImplementedError("Refresh tokens are not used; reconnect after the one-year access token expires.")
+        row = oauth_store.consume_refresh_token(refresh_token.token, client.client_id)
+        if not row:
+            raise ValueError("Refresh token is invalid, expired, or already used. Reconnect your YouTube account.")
+        allowed = set(row["scopes"])
+        requested = set(scopes or row["scopes"])
+        if not requested.issubset(allowed):
+            raise ValueError("Requested scopes exceed the original grant.")
+        return self._issue_tokens(client.client_id, row["subject"], sorted(requested), row["resource"])
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
-        claims = self._decode_access_token(token.token)
-        if claims and claims.get("jti"):
-            self.revoked.add(claims["jti"])
+        if isinstance(token, RefreshToken):
+            oauth_store.revoke_refresh_token(token.token)
+        else:
+            claims = self._decode_access_token(token.token)
+            if claims and claims.get("jti"):
+                oauth_store.revoke_access_jti(str(claims["jti"]), float(claims.get("exp", time.time() + 3600)))
 
 
-require_env("APP_SECRET", "MCP_LOGIN_USERNAME", "MCP_LOGIN_PASSWORD")
-if len(env("MCP_LOGIN_PASSWORD")) < 16:
-    raise RuntimeError("MCP_LOGIN_PASSWORD must be at least 16 characters.")
+require_env("APP_SECRET", "TOKEN_ENCRYPTION_KEY")
 base_url = public_base_url()
 if not base_url.startswith("https://"):
     raise RuntimeError("PUBLIC_BASE_URL must use HTTPS.")
@@ -197,8 +263,9 @@ auth_settings = AuthSettings(
     client_registration_options=ClientRegistrationOptions(
         enabled=True, valid_scopes=["ytagent"], default_scopes=["ytagent"],
     ),
-    revocation_options=RevocationOptions(enabled=False),
-    required_scopes=["ytagent"],
+    revocation_options=RevocationOptions(enabled=True),
+    required_scopes=[],
+    scopes_supported=["ytagent"],
 )
 
 mcp = FastMCP(
