@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - frontend
+      - public-multi-user-oauth
     paths:
       - "frontend/web/app/**"
       - "firebase.json"
