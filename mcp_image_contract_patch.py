@@ -1,6 +1,6 @@
 """Expose exact YouTube channel-avatar and uploaded-video thumbnail URLs.
 
-This compatibility layer wraps only the two account image tools. It never
+This compatibility layer wraps only the channel-image and uploaded-video tools. It never
 changes IDs, titles, descriptions, statistics, or original YouTube thumbnail
 variants; it merely adds explicit aliases for reliable client rendering.
 """
@@ -124,7 +124,7 @@ try:
         def decorate(fn):
             name = tool_name or getattr(fn, "__name__", "")
             if name not in {
-                "get_my_youtube_profile",
+                "get_my_youtube_channel",
                 "list_my_youtube_videos",
             }:
                 return _original_tool(self, *args, **kwargs)(fn)
@@ -143,7 +143,7 @@ try:
         if args and callable(args[0]) and len(args) == 1 and not kwargs:
             fn = args[0]
             if getattr(fn, "__name__", "") in {
-                "get_my_youtube_profile",
+                "get_my_youtube_channel",
                 "list_my_youtube_videos",
             }:
                 return _original_tool(self, description=(inspect.getdoc(fn) or "") + _IMAGE_CONTRACT)(_wrap(fn))
