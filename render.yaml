@@ -6,7 +6,7 @@ services:
     buildCommand: >-
       cat payload/part*.b64 > bundle.b64
       && python repair_bundle.py
-      && python -c "import shutil; shutil.copytree('/tmp/ytbundle/youtube-agent-mcp','.',dirs_exist_ok=True,ignore=shutil.ignore_patterns('render.yaml','requirements.txt'))"
+      && python -c "import shutil; shutil.copytree('/tmp/ytbundle/youtube-agent-mcp','.',dirs_exist_ok=True,ignore=shutil.ignore_patterns('render.yaml','requirements.txt','app.py','oauth_store.py'))"
       && python bootstrap_upstream.py
       && pip install -r requirements.txt
       && python -m compileall -q app.py oauth_store.py
