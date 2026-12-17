@@ -402,7 +402,242 @@ async def run_protocol_smoke_tests():
         if not call_result.get("isError") or not challenges or "resource_metadata=" not in challenges[0]:
             raise RuntimeError("Protected MCP tool did not return the required mcp/www_authenticate challenge.")
 
-    print("OAuth/MCP protocol smoke tests passed: authorization metadata, protected-resource metadata, DCR registration, PKCE Google redirect, Streamable HTTP initialize, tools/list (24 tools), and unauthenticated tool challenge.")
+        # Simulate Google's successful consent callback without making an external account change.
+        # This exercises our callback -> one-time code -> PKCE token exchange -> refresh/revoke path.
+        global exchange_google_code, yt_api
+        original_exchange = exchange_google_code
+        original_yt_api = yt_api
+        original_get_user = oauth_store.get_session_user
+        original_create_session = oauth_store.create_session
+        original_create_auth_code = oauth_store.create_mcp_auth_code
+        original_consume_auth_code = oauth_store.consume_mcp_auth_code
+        original_delete_session = oauth_store.delete_session
+        smoke_session = "startup-mcp-smoke-" + secrets.token_hex(8)
+        smoke_auth_code = {"value": None}
+        smoke_grant = {}
+        code_used = {"value": False}
+        revoked_sessions = []
+
+        def fake_exchange_google_code(code):
+            if code != "startup-google-consent-code":
+                raise RuntimeError("Unexpected Google callback code in startup test.")
+            return "startup-google-user", []
+
+        def fake_create_session(user_id):
+            if user_id != "startup-google-user":
+                raise RuntimeError("Google callback did not preserve the authenticated subject.")
+            return smoke_session
+
+        def fake_create_auth_code(code, session_id, registered_id, redirect_uri, challenge, scope, resource):
+            smoke_auth_code["value"] = code
+            smoke_grant.update({
+                "session_id": session_id,
+                "client_id": registered_id,
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "scope": scope,
+                "resource": resource,
+            })
+
+        def fake_consume_auth_code(code):
+            if code == smoke_auth_code["value"] and not code_used["value"]:
+                code_used["value"] = True
+                return dict(smoke_grant)
+            return original_consume_auth_code(code)
+
+        def fake_get_user(session_id):
+            if session_id == smoke_session:
+                return {
+                    "user_id": "startup-google-user",
+                    "email": "startup-smoke@example.invalid",
+                    "name": "Startup Smoke Test",
+                    "picture": "",
+                    "channels": [],
+                }
+            return original_get_user(session_id)
+
+        def fake_delete_session(session_id):
+            if session_id == smoke_session:
+                revoked_sessions.append(session_id)
+                return None
+            return original_delete_session(session_id)
+
+        mock_channel = {
+            "id": "startup-smoke-channel",
+            "snippet": {"title": "Startup Smoke Channel"},
+            "statistics": {"subscriberCount": "13", "videoCount": "1", "viewCount": "29"},
+            "contentDetails": {"relatedPlaylists": {"uploads": "startup-smoke-uploads"}},
+        }
+        mock_video = {
+            "id": "startup-smoke-video",
+            "snippet": {"title": "Startup Smoke Video", "description": "test", "channelTitle": "Startup Smoke Channel"},
+            "statistics": {"viewCount": "29", "likeCount": "3", "commentCount": "1"},
+            "contentDetails": {"duration": "PT1M"},
+        }
+
+        def fake_yt_api(session_id, endpoint, params):
+            if session_id != smoke_session:
+                return original_yt_api(session_id, endpoint, params)
+            if endpoint == "channels":
+                return {"items": [mock_channel]}
+            if endpoint == "playlistItems":
+                return {"items": [{"contentDetails": {"videoId": "startup-smoke-video"}}]}
+            if endpoint == "videos":
+                return {"items": [mock_video]}
+            if endpoint == "search":
+                return {"items": [{"id": {"videoId": "startup-smoke-video"}, "snippet": mock_video["snippet"]}]}
+            if endpoint == "commentThreads":
+                return {"items": [{"id": "startup-smoke-comment", "snippet": {"topLevelComment": {"snippet": {"textDisplay": "Smoke test comment"}}}}]}
+            return {"items": []}
+
+        exchange_google_code = fake_exchange_google_code
+        yt_api = fake_yt_api
+        oauth_store.get_session_user = fake_get_user
+        oauth_store.create_session = fake_create_session
+        oauth_store.create_mcp_auth_code = fake_create_auth_code
+        oauth_store.consume_mcp_auth_code = fake_consume_auth_code
+        oauth_store.delete_session = fake_delete_session
+
+        try:
+            google_callback = await client.get("/oauth/youtube/callback", params={
+                "code": "startup-google-consent-code",
+                "state": google_params.get("state", [""])[0],
+            })
+            if google_callback.status_code != 303 or not smoke_auth_code["value"]:
+                raise RuntimeError("Google OAuth callback did not return a ChatGPT authorization code.")
+            returned = parse_qs(urlsplit(google_callback.headers.get("location", "")).query)
+            if returned.get("state") != ["startup-contract-test"] or returned.get("iss") != [ISSUER]:
+                raise RuntimeError("Google callback did not preserve the ChatGPT state and issuer.")
+            if returned.get("code") != [smoke_auth_code["value"]]:
+                raise RuntimeError("Google callback returned a different authorization code.")
+
+            token_body = {
+                "grant_type": "authorization_code",
+                "client_id": client_id,
+                "code": smoke_auth_code["value"],
+                "redirect_uri": callback,
+                "code_verifier": verifier,
+                "resource": MCP_RESOURCE,
+            }
+            token_response = await client.post(
+                "/oauth/token",
+                content=urlencode(token_body),
+                headers={"content-type": "application/x-www-form-urlencoded"},
+            )
+            if token_response.status_code != 200:
+                raise RuntimeError("OAuth authorization-code token exchange failed.")
+            token_data = token_response.json()
+            access_token = token_data.get("access_token", "")
+            refresh_token = token_data.get("refresh_token", "")
+            if token_data.get("token_type") != "Bearer" or not access_token or not refresh_token:
+                raise RuntimeError("OAuth token exchange did not return bearer and refresh tokens.")
+            access_claims = decode_access_token(access_token)
+            if not access_claims or access_claims.get("sid") != smoke_session:
+                raise RuntimeError("Issued access token failed issuer, audience, scope or session verification.")
+
+            replay = await client.post(
+                "/oauth/token",
+                content=urlencode(token_body),
+                headers={"content-type": "application/x-www-form-urlencoded"},
+            )
+            if replay.status_code != 400:
+                raise RuntimeError("OAuth authorization codes are not single-use.")
+
+            refresh_response = await client.post(
+                "/oauth/token",
+                content=urlencode({
+                    "grant_type": "refresh_token",
+                    "client_id": client_id,
+                    "refresh_token": refresh_token,
+                    "resource": MCP_RESOURCE,
+                }),
+                headers={"content-type": "application/x-www-form-urlencoded"},
+            )
+            if refresh_response.status_code != 200 or not decode_access_token(refresh_response.json().get("access_token", "")):
+                raise RuntimeError("OAuth refresh-token grant failed.")
+
+            # Call every registered MCP tool using the token issued by the tested OAuth flow.
+            # YouTube API responses are stubbed only for this startup test; no real Google data is read.
+            authenticated_headers = {**headers, "authorization": "Bearer " + access_token}
+            srt = (
+                "1\\n00:00:00,000 --> 00:00:07,000\\nA clear opening introduces the main idea.\\n\\n"
+                "2\\n00:00:10,000 --> 00:00:17,000\\nThe first section explains the starting point.\\n\\n"
+                "3\\n00:00:20,000 --> 00:00:27,000\\nThe second section gives a practical example.\\n\\n"
+                "4\\n00:00:30,000 --> 00:00:37,000\\nThe third section compares the alternatives.\\n\\n"
+                "5\\n00:00:40,000 --> 00:00:47,000\\nThe fourth section shows the actual result.\\n\\n"
+                "6\\n00:00:50,000 --> 00:00:57,000\\nThe fifth section explains the useful lesson.\\n\\n"
+                "7\\n00:01:00,000 --> 00:01:07,000\\nThe final section summarizes the method.\\n\\n"
+                "8\\n00:01:10,000 --> 00:01:17,000\\nThe closing section gives the next step."
+            )
+            retention_csv = "position,retention\\n0,100\\n10,92\\n20,86\\n30,80\\n40,75\\n50,70\\n60,65\\n70,60\\n"
+            viral_json = json.dumps([
+                {"channel": "Smoke channel", "title": "How to edit faster", "views": 100, "url": "https://example.invalid/1"},
+                {"channel": "Smoke channel", "title": "Why this workflow works", "views": 110, "url": "https://example.invalid/2"},
+                {"channel": "Smoke channel", "title": "I tested 5 editing methods", "views": 120, "url": "https://example.invalid/3"},
+                {"channel": "Smoke channel", "title": "The result nobody expected", "views": 10000, "url": "https://example.invalid/4"},
+            ])
+            test_calls = {
+                "get_my_youtube_channel": {},
+                "get_my_youtube_profile": {},
+                "list_my_youtube_videos": {"max_results": 2},
+                "search_youtube_videos": {"query": "startup smoke test", "max_results": 2},
+                "get_youtube_video_details": {"video_id": "startup-smoke-video"},
+                "list_youtube_video_comments": {"video_id": "startup-smoke-video", "max_results": 2},
+                "load_yt_audit_skill": {},
+                "load_yt_chapters_skill": {},
+                "load_yt_comment_skill": {},
+                "load_yt_edit_skill": {},
+                "load_yt_package_skill": {},
+                "load_yt_plan_skill": {},
+                "load_yt_retention_skill": {},
+                "load_yt_script_skill": {},
+                "load_yt_seo_skill": {},
+                "load_yt_shorts_skill": {},
+                "load_yt_viral_skill": {},
+                "score_youtube_hook": {"hook": "You can save 30 minutes with this practical change"},
+                "lint_youtube_title_thumbnail": {"title": "I Tested 7 Editing Tricks In 2026", "thumbnail_text": "7 TRICKS"},
+                "create_youtube_edit_decision_list": {"transcript_srt": srt},
+                "generate_youtube_chapters": {"transcript_srt": srt, "target_count": 6},
+                "analyze_youtube_retention": {"retention_csv": retention_csv, "duration_seconds": 120},
+                "rank_viral_youtube_videos": {"collected_videos_json": viral_json, "minimum_channel_multiple": 1.5},
+                "get_youtube_voice_profile_template": {},
+            }
+            passed_tools = []
+            for index, (tool_name, arguments) in enumerate(test_calls.items(), start=10):
+                result_response = await client.post("/mcp", headers=authenticated_headers, json={
+                    "jsonrpc": "2.0",
+                    "id": index,
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": arguments},
+                })
+                if result_response.status_code != 200:
+                    raise RuntimeError("MCP tool " + tool_name + " returned HTTP " + str(result_response.status_code))
+                result_body = result_response.json()
+                if result_body.get("error"):
+                    raise RuntimeError("MCP tool " + tool_name + " returned a JSON-RPC error.")
+                tool_result = result_body.get("result") or {}
+                if tool_result.get("isError"):
+                    detail = " ".join(item.get("text", "") for item in tool_result.get("content", []) if item.get("type") == "text")
+                    raise RuntimeError("MCP tool " + tool_name + " failed: " + detail[:500])
+                passed_tools.append(tool_name)
+
+            revoke_response = await client.post(
+                "/oauth/revoke",
+                content=urlencode({"token": refresh_token, "token_type_hint": "refresh_token"}),
+                headers={"content-type": "application/x-www-form-urlencoded"},
+            )
+            if revoke_response.status_code != 200 or smoke_session not in revoked_sessions:
+                raise RuntimeError("OAuth token revocation did not invalidate the authenticated session.")
+        finally:
+            exchange_google_code = original_exchange
+            yt_api = original_yt_api
+            oauth_store.get_session_user = original_get_user
+            oauth_store.create_session = original_create_session
+            oauth_store.create_mcp_auth_code = original_create_auth_code
+            oauth_store.consume_mcp_auth_code = original_consume_auth_code
+            oauth_store.delete_session = original_delete_session
+
+    print("OAuth/MCP protocol smoke tests passed: DCR, PKCE, Google callback, code exchange, one-time codes, refresh/revoke, Streamable HTTP, and all 24 authenticated MCP tools.")
 
 
 @asynccontextmanager
