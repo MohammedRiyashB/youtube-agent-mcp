@@ -285,6 +285,126 @@ mcp = FastMCP("YouTube Agent", stateless_http=True, json_response=True)
 mcp_http_app = mcp.streamable_http_app()
 
 
+async def run_protocol_smoke_tests():
+    # Exercise the public OAuth and MCP HTTP contracts in-process before serving traffic.
+    import httpx
+
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=True)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url=ISSUER,
+        follow_redirects=False,
+        timeout=10,
+    ) as client:
+        metadata_response = await client.get("/.well-known/oauth-authorization-server")
+        if metadata_response.status_code != 200:
+            raise RuntimeError("OAuth authorization-server metadata endpoint failed.")
+        metadata = metadata_response.json()
+        for key in ("issuer", "authorization_endpoint", "token_endpoint", "registration_endpoint"):
+            if not metadata.get(key):
+                raise RuntimeError("OAuth metadata is missing " + key + ".")
+        if metadata.get("code_challenge_methods_supported") != ["S256"]:
+            raise RuntimeError("OAuth metadata does not require PKCE S256.")
+        if metadata.get("client_id_metadata_document_supported") is not None:
+            raise RuntimeError("OAuth metadata must advertise DCR, not CIMD.")
+
+        resource_response = await client.get("/.well-known/oauth-protected-resource")
+        resource_data = resource_response.json()
+        if resource_response.status_code != 200 or resource_data.get("resource") != MCP_RESOURCE:
+            raise RuntimeError("Protected-resource metadata does not match this MCP endpoint.")
+        if resource_data.get("authorization_servers") != [ISSUER]:
+            raise RuntimeError("Protected-resource metadata is missing this OAuth issuer.")
+
+        callback = "https://chatgpt.com/connector/oauth/self-test"
+        registration = await client.post("/oauth/register", json={
+            "redirect_uris": [callback],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+            "client_name": "MCP startup contract test",
+        })
+        if registration.status_code != 200:
+            raise RuntimeError("Dynamic Client Registration endpoint rejected a valid public client.")
+        registered_client = registration.json()
+        client_id = registered_client.get("client_id") or ""
+        if not client_id or registered_client.get("token_endpoint_auth_method") != "none":
+            raise RuntimeError("Dynamic Client Registration returned an invalid public client.")
+        if client_metadata(client_id).get("redirect_uris") != [callback]:
+            raise RuntimeError("DCR client metadata could not be reloaded after registration.")
+
+        verifier = secrets.token_urlsafe(48)
+        authorize = await client.get("/oauth/authorize", params={
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": callback,
+            "code_challenge": pkce_challenge(verifier),
+            "code_challenge_method": "S256",
+            "scope": "youtube.readonly",
+            "resource": MCP_RESOURCE,
+            "state": "startup-contract-test",
+        })
+        location = authorize.headers.get("location", "")
+        if authorize.status_code != 302 or not location.startswith("https://accounts.google.com/o/oauth2/v2/auth?"):
+            raise RuntimeError("OAuth authorize did not redirect a valid ChatGPT client to Google consent.")
+        google_params = parse_qs(urlsplit(location).query)
+        if google_params.get("redirect_uri") != [google_redirect_uri()] or "youtube.readonly" not in google_params.get("scope", [""])[0]:
+            raise RuntimeError("Google authorization request does not contain the configured callback and YouTube readonly scope.")
+
+        headers = {
+            "accept": "application/json, text/event-stream",
+            "content-type": "application/json",
+            "host": urlsplit(ISSUER).netloc,
+        }
+        initialize = await client.post("/mcp", headers=headers, json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "youtube-agent-startup-check", "version": "1"},
+            },
+        })
+        if initialize.status_code != 200:
+            raise RuntimeError("MCP Streamable HTTP initialize failed: HTTP " + str(initialize.status_code))
+        initialized = initialize.json()
+        if not (initialized.get("result") or {}).get("serverInfo", {}).get("name"):
+            raise RuntimeError("MCP initialize response does not identify the server.")
+
+        listed = await client.post("/mcp", headers=headers, json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {},
+        })
+        if listed.status_code != 200:
+            raise RuntimeError("MCP tools/list failed: HTTP " + str(listed.status_code))
+        listed_body = listed.json()
+        tools = (listed_body.get("result") or {}).get("tools") or []
+        if len(tools) != 24:
+            raise RuntimeError("MCP protocol exposed " + str(len(tools)) + " tools instead of 24.")
+        for item in tools:
+            schemes = (item.get("_meta") or item.get("meta") or {}).get("securitySchemes") or []
+            if not schemes or not any(scheme.get("type") == "oauth2" and "youtube.readonly" in scheme.get("scopes", []) for scheme in schemes):
+                raise RuntimeError("MCP tool " + str(item.get("name")) + " does not expose OAuth securitySchemes.")
+
+        protected_call = await client.post("/mcp", headers=headers, json={
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "get_my_youtube_profile", "arguments": {}},
+        })
+        if protected_call.status_code != 200:
+            raise RuntimeError("Unauthenticated MCP protected tool call returned HTTP " + str(protected_call.status_code))
+        call_result = (protected_call.json().get("result") or {})
+        auth_meta = call_result.get("_meta") or call_result.get("meta") or {}
+        challenges = auth_meta.get("mcp/www_authenticate") or []
+        if not call_result.get("isError") or not challenges or "resource_metadata=" not in challenges[0]:
+            raise RuntimeError("Protected MCP tool did not return the required mcp/www_authenticate challenge.")
+
+    print("OAuth/MCP protocol smoke tests passed: authorization metadata, protected-resource metadata, DCR registration, PKCE Google redirect, Streamable HTTP initialize, tools/list (24 tools), and unauthenticated tool challenge.")
+
+
 @asynccontextmanager
 async def lifespan(_app):
     # Fail closed at startup so Render cannot report a healthy service with broken OAuth config.
@@ -321,6 +441,7 @@ async def lifespan(_app):
     oauth_store.ensure_schema()
     print("OAuth startup checks passed: Google OAuth config, encrypted token storage, database, DCR, MCP OAuth metadata, and 24 protected tools (11 upstream skills).")
     async with mcp.session_manager.run():
+        await run_protocol_smoke_tests()
         yield
 
 
