@@ -1,14 +1,4 @@
 {
-  "projects": {
-    "default": "youtubemcpagent"
-  },
-  "targets": {
-    "youtubemcpagent": {
-      "hosting": {
-        "mcpagent": [
-          "mcpagent"
-        ]
-      }
-    }
-  }
+  "projects": { "default": "youtubemcpagent" },
+  "targets": { "youtubemcpagent": { "hosting": { "mcpagent": ["mcpagent"] } } }
 }

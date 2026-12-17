@@ -14,50 +14,25 @@ concurrency:
 
 jobs:
   deploy:
-    name: Deploy Firebase Hosting
+    name: Deploy existing Firebase Hosting site
     runs-on: ubuntu-latest
     steps:
       - name: Check out frontend
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Build public OAuth configuration
+      - name: Verify Firebase service-account connection
         env:
-          GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.GOOGLE_OAUTH_CLIENT_ID || secrets.GOOGLE_CLIENT_ID || vars.GOOGLE_OAUTH_CLIENT_ID || vars.GOOGLE_CLIENT_ID }}
-        run: |
-          if [ -z "$GOOGLE_OAUTH_CLIENT_ID" ]; then
-            echo "::error::Missing Google Web OAuth client ID. Add GOOGLE_OAUTH_CLIENT_ID as a GitHub repository secret or variable."
-            exit 1
-          fi
-          node <<'NODE'
-          const fs = require("node:fs");
-          const clientId = process.env.GOOGLE_OAUTH_CLIENT_ID.trim();
-          fs.writeFileSync(
-            "public/config.js",
-            "window.YT_APP_CONFIG = Object.freeze({ googleClientId: " +
-              JSON.stringify(clientId) +
-              " });\n",
-            "utf8"
-          );
-          NODE
-
-      - name: Verify Firebase service account is configured
-        env:
-          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_YOUTUBEMCPAGENT || secrets.FIREBASE_SERVICE_ACCOUNT }}
+          FIREBASE_SERVICE_ACCOUNT_JSON: \${{ secrets.FIREBASE_SERVICE_ACCOUNT_YOUTUBEMCPAGENT || secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: |
           if [ -z "$FIREBASE_SERVICE_ACCOUNT_JSON" ]; then
-            echo "::error::Missing Firebase service-account secret. Expected FIREBASE_SERVICE_ACCOUNT_YOUTUBEMCPAGENT or FIREBASE_SERVICE_ACCOUNT."
+            echo "::error::Firebase service-account secret is not configured."
             exit 1
           fi
 
-      - name: Deploy live Firebase Hosting site
+      - name: Deploy existing live Firebase Hosting target
         uses: FirebaseExtended/action-hosting-deploy@v0
         with:
-          repoToken: ${{ secrets.GITHUB_TOKEN }}
-          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_YOUTUBEMCPAGENT || secrets.FIREBASE_SERVICE_ACCOUNT }}
+          repoToken: \${{ secrets.GITHUB_TOKEN }}
+          firebaseServiceAccount: \${{ secrets.FIREBASE_SERVICE_ACCOUNT_YOUTUBEMCPAGENT || secrets.FIREBASE_SERVICE_ACCOUNT }}
           projectId: youtubemcpagent
           channelId: live

@@ -4,38 +4,31 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#111318">
-  <meta name="description" content="Connect your Google account and view your YouTube channel.">
-  <title>YouTube Agent — Connect channel</title>
+  <meta name="description" content="Sign in securely and connect your YouTube channel.">
+  <title>YouTube Agent — Connect your channel</title>
   <link rel="stylesheet" href="/styles.css">
   <script src="/config.js"></script>
-  <script src="https://accounts.google.com/gsi/client" async defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
   <div class="page-glow page-glow-one" aria-hidden="true"></div>
   <div class="page-glow page-glow-two" aria-hidden="true"></div>
-
   <div class="app-shell">
     <header class="topbar">
       <a class="brand" href="/" aria-label="YouTube Agent home">
         <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" role="img">
-            <path d="M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.6 12 3.6 12 3.6s-7.5 0-9.4.5A3 3 0 0 0 .5 6.2 31 31 0 0 0 0 12a31 31 0 0 0 .5 5.8 3 3 0 0 0 2.1 2.1c1.9.5 9.4.5 9.4.5s7.5 0 9.4-.5a3 3 0 0 0 2.1-2.1A31 31 0 0 0 24 12a31 31 0 0 0-.5-5.8ZM9.6 15.6V8.4L16 12l-6.4 3.6Z"/>
-          </svg>
+          <svg viewBox="0 0 24 24"><path d="M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.6 12 3.6 12 3.6s-7.5 0-9.4.5A3 3 0 0 0 .5 6.2 31 31 0 0 0 0 12a31 31 0 0 0 .5 5.8 3 3 0 0 0 2.1 2.1c1.9.5 9.4.5 9.4.5s7.5 0 9.4-.5a3 3 0 0 0 2.1-2.1A31 31 0 0 0 24 12a31 31 0 0 0-.5-5.8ZM9.6 15.6V8.4L16 12l-6.4 3.6Z"/></svg>
         </span>
         <span class="brand-name">YouTube Agent</span>
       </a>
-      <div class="topbar-note"><span class="status-dot"></span> PRIVATE ACCOUNT CONNECTION</div>
+      <div class="topbar-note"><span class="status-dot"></span> SECURE GOOGLE CONNECTION</div>
     </header>
 
     <main>
       <section id="loginPanel" class="login-panel">
         <div class="eyebrow"><span class="eyebrow-line"></span> YOUR CHANNEL WORKSPACE</div>
         <h1>Connect your<br><span>YouTube channel.</span></h1>
-        <p class="intro">
-          Sign in with Google and approve read-only access. Your channel details
-          will appear here after permission is granted.
-        </p>
+        <p class="intro">Sign in with Google and approve read-only YouTube access. Your channel will appear here after permission is granted.</p>
 
         <div class="permission-card">
           <div class="permission-icon" aria-hidden="true">
@@ -49,11 +42,15 @@
 
         <button id="connectBtn" class="google-button" type="button">
           <span class="google-g" aria-hidden="true">G</span>
-          <span>Continue with Google</span>
+          <span id="connectLabel">Continue with Google</span>
           <svg class="button-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
         </button>
+        <p class="fine-print">Google login and secure token storage are handled by Render. OAuth secrets never enter this page.</p>
 
-        <p class="fine-print">Google will ask you to choose an account and approve the requested YouTube access.</p>
+        <div class="backend-statuses" aria-live="polite">
+          <div><span id="oauthStatusDot" class="mini-dot pending"></span><span>OAuth backend</span><strong id="oauthStatusText">Checking</strong></div>
+          <div><span id="agentStatusDot" class="mini-dot pending"></span><span>YouTube Agent backend</span><strong id="agentStatusText">Checking</strong></div>
+        </div>
       </section>
 
       <section id="channelPanel" class="channel-panel" hidden>
@@ -64,7 +61,6 @@
           </div>
           <div class="connected-badge"><span class="status-dot"></span> CONNECTED</div>
         </div>
-
         <div class="account-bar">
           <img id="accountAvatar" class="account-avatar" alt="" hidden>
           <div class="account-copy">
@@ -73,10 +69,8 @@
           </div>
           <button id="disconnectBtn" class="text-button" type="button">Disconnect</button>
         </div>
-
         <div class="section-caption">YOUTUBE CHANNELS</div>
         <div id="channelsGrid" class="channels-grid" aria-live="polite"></div>
-
         <div class="channel-actions">
           <span id="lastUpdated" class="last-updated"></span>
           <button id="refreshBtn" class="secondary-button" type="button">
@@ -85,13 +79,12 @@
           </button>
         </div>
       </section>
-
       <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
     </main>
 
     <footer class="footer">
       <span>YOUTUBE AGENT</span>
-      <span>FIRST VERSION · GOOGLE SIGN-IN + CHANNEL VIEW</span>
+      <span>GOOGLE OAUTH · READ-ONLY CHANNEL VIEW</span>
     </footer>
   </div>
 </body>

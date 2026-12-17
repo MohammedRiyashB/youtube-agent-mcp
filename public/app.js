@@ -1,12 +1,12 @@
 (() => {
   "use strict";
-
   const config = window.YT_APP_CONFIG || {};
-  const clientId = String(config.googleClientId || "").trim();
-
+  const oauthBase = String(config.oauthBackendUrl || "").replace(/\/+$/, "");
+  const agentBase = String(config.agentBackendUrl || "").replace(/\/+$/, "");
   const loginPanel = document.getElementById("loginPanel");
   const channelPanel = document.getElementById("channelPanel");
   const connectBtn = document.getElementById("connectBtn");
+  const connectLabel = document.getElementById("connectLabel");
   const disconnectBtn = document.getElementById("disconnectBtn");
   const refreshBtn = document.getElementById("refreshBtn");
   const notice = document.getElementById("notice");
@@ -15,13 +15,8 @@
   const accountEmail = document.getElementById("accountEmail");
   const channelsGrid = document.getElementById("channelsGrid");
   const lastUpdated = document.getElementById("lastUpdated");
-
-  const YOUTUBE_SCOPE = "https://www.googleapis.com/auth/youtube.readonly";
-  const USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
-  const CHANNELS_URL = "https://www.googleapis.com/youtube/v3/channels?part=snippet%2Cstatistics&mine=true";
-
-  let accessToken = "";
-  let tokenClient = null;
+  const storageKey = "youtube_agent_session";
+  let sessionToken = sessionStorage.getItem(storageKey) || "";
   let busy = false;
 
   function showNotice(message, type) {
@@ -29,199 +24,168 @@
     notice.className = "notice" + (type ? " " + type : "");
     notice.hidden = false;
   }
-
   function clearNotice() {
     notice.textContent = "";
     notice.className = "notice";
     notice.hidden = true;
   }
-
   function setBusy(value) {
     busy = value;
     connectBtn.disabled = value;
     refreshBtn.disabled = value;
     connectBtn.setAttribute("aria-busy", value ? "true" : "false");
-    connectBtn.querySelector("span:nth-child(2)").textContent = value ? "Connecting..." : "Continue with Google";
+    connectLabel.textContent = value ? "Connecting..." : "Continue with Google";
   }
-
+  function setBackendStatus(kind, online, label) {
+    document.getElementById(kind + "StatusDot").className = "mini-dot " + (online ? "online" : "offline");
+    document.getElementById(kind + "StatusText").textContent = label || (online ? "Online" : "Unavailable");
+  }
+  async function checkBackend(url, kind) {
+    if (!url) {
+      setBackendStatus(kind, false, "Not configured");
+      return;
+    }
+    try {
+      const response = await fetch(url + "/healthz", {cache: "no-store"});
+      const body = await response.json().catch(() => ({}));
+      setBackendStatus(kind, response.ok && body.ok !== false, response.ok ? "Online" : "Unavailable");
+    } catch (_) {
+      setBackendStatus(kind, false, "Waking / offline");
+    }
+  }
+  async function requestJson(path, options) {
+    const opts = options || {};
+    const headers = Object.assign({}, opts.headers || {});
+    if (sessionToken) headers.Authorization = "Bearer " + sessionToken;
+    if (opts.body) headers["Content-Type"] = "application/json";
+    const response = await fetch(oauthBase + path, Object.assign({}, opts, {headers}));
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = new Error(body.detail || body.error || ("Request failed with HTTP " + response.status));
+      error.status = response.status;
+      throw error;
+    }
+    return body;
+  }
   function formatNumber(value) {
     if (value === undefined || value === null || value === "") return "—";
     const number = Number(value);
     return Number.isFinite(number) ? new Intl.NumberFormat("en-IN").format(number) : "—";
   }
-
-  function makeElement(tag, className, text) {
-    const node = document.createElement(tag);
-    if (className) node.className = className;
-    if (text !== undefined) node.textContent = text;
-    return node;
+  function node(tag, className, value) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (value !== undefined) el.textContent = value;
+    return el;
   }
-
-  async function getJson(url) {
-    const response = await fetch(url, {
-      method: "GET",
-      headers: { Authorization: "Bearer " + accessToken }
-    });
-
-    let body = {};
-    try { body = await response.json(); } catch (_) {}
-
-    if (!response.ok) {
-      const detail = body && body.error && body.error.message
-        ? body.error.message
-        : "Google API request failed with HTTP " + response.status + ".";
-      const error = new Error(detail);
-      error.status = response.status;
-      error.apiCode = body && body.error && body.error.errors && body.error.errors[0]
-        ? body.error.errors[0].reason
-        : "";
-      throw error;
-    }
-    return body;
-  }
-
   function createChannelCard(channel) {
     const snippet = channel.snippet || {};
     const stats = channel.statistics || {};
-    const thumbnails = snippet.thumbnails || {};
-    const thumb = thumbnails.high || thumbnails.medium || thumbnails.default || {};
-
-    const card = makeElement("article", "channel-card");
-    const avatar = makeElement("img", "channel-avatar");
+    const thumbs = snippet.thumbnails || {};
+    const thumb = thumbs.high || thumbs.medium || thumbs.default || {};
+    const card = node("article", "channel-card");
+    const avatar = node("img", "channel-avatar");
     avatar.alt = "";
     avatar.loading = "lazy";
-    if (thumb.url && thumb.url.startsWith("https://")) avatar.src = thumb.url;
-
-    const details = makeElement("div", "channel-details");
-    const title = makeElement("h2", "channel-title", snippet.title || "YouTube channel");
-    const handleText = snippet.customUrl ? String(snippet.customUrl) : "Your connected channel";
-    const handle = makeElement("div", "channel-handle", handleText);
-    const statsRow = makeElement("div", "channel-stats");
-
-    const values = [
+    if (thumb.url && thumb.url.indexOf("https://") === 0) avatar.src = thumb.url;
+    const details = node("div", "channel-details");
+    details.appendChild(node("h2", "channel-title", snippet.title || "YouTube channel"));
+    details.appendChild(node("div", "channel-handle", snippet.customUrl || "Connected channel"));
+    const statsRow = node("div", "channel-stats");
+    [
       ["Subscribers", stats.hiddenSubscriberCount ? "Hidden" : formatNumber(stats.subscriberCount)],
       ["Videos", formatNumber(stats.videoCount)],
       ["Views", formatNumber(stats.viewCount)]
-    ];
-
-    values.forEach(([label, value]) => {
-      const stat = makeElement("div", "stat");
-      stat.appendChild(makeElement("strong", "", value));
-      stat.appendChild(makeElement("span", "", label));
+    ].forEach(([label, value]) => {
+      const stat = node("div", "stat");
+      stat.append(node("strong", "", value), node("span", "", label));
       statsRow.appendChild(stat);
     });
-
-    const link = makeElement("a", "channel-link", "Open channel ↗");
+    const link = node("a", "channel-link", "Open channel ↗");
     link.href = "https://www.youtube.com/channel/" + encodeURIComponent(channel.id);
     link.target = "_blank";
     link.rel = "noopener noreferrer";
-
-    details.append(title, handle, statsRow, link);
+    details.append(statsRow, link);
     card.append(avatar, details);
     return card;
   }
-
-  async function loadChannels() {
+  function renderData(data) {
+    const profile = data.profile || {};
+    const channels = Array.isArray(data.channels) ? data.channels : [];
+    if (!channels.length) throw new Error("No YouTube channel was returned for this Google account.");
+    accountName.textContent = profile.name || "Google account connected";
+    accountEmail.textContent = profile.email || "Read-only YouTube access granted";
+    if (profile.picture && profile.picture.indexOf("https://") === 0) {
+      accountAvatar.src = profile.picture;
+      accountAvatar.hidden = false;
+    } else {
+      accountAvatar.hidden = true;
+    }
+    channelsGrid.replaceChildren();
+    channels.forEach((channel) => channelsGrid.appendChild(createChannelCard(channel)));
+    loginPanel.hidden = true;
+    channelPanel.hidden = false;
+    lastUpdated.textContent = "Updated " + new Date().toLocaleTimeString();
+    showNotice(channels.length + (channels.length === 1 ? " channel connected successfully." : " channels connected successfully."), "success");
+  }
+  async function exchangeCode(code) {
     setBusy(true);
     clearNotice();
-
     try {
-      const profile = await getJson(USERINFO_URL).catch(() => null);
-      const channelData = await getJson(CHANNELS_URL);
-      const channels = Array.isArray(channelData.items) ? channelData.items : [];
-
-      if (!channels.length) {
-        throw new Error("Google sign-in succeeded, but this Google account has no YouTube channel available to this app. Choose the Google account that owns your channel.");
-      }
-
-      accountName.textContent = profile && profile.name ? profile.name : "Google account connected";
-      accountEmail.textContent = profile && profile.email ? profile.email : "Read-only YouTube access granted";
-
-      if (profile && profile.picture && profile.picture.startsWith("https://")) {
-        accountAvatar.src = profile.picture;
-        accountAvatar.hidden = false;
-      } else {
-        accountAvatar.hidden = true;
-      }
-
-      channelsGrid.replaceChildren();
-      channels.forEach((channel) => channelsGrid.appendChild(createChannelCard(channel)));
-
-      loginPanel.hidden = true;
-      channelPanel.hidden = false;
-      lastUpdated.textContent = "Updated " + new Date().toLocaleTimeString();
-      showNotice(channels.length + (channels.length === 1 ? " channel connected successfully." : " channels connected successfully."), "success");
+      const response = await fetch(oauthBase + "/oauth/youtube/exchange", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({code: code})
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || "The Google login could not be completed.");
+      sessionToken = data.session_token || "";
+      if (!sessionToken) throw new Error("The OAuth backend did not return an app session.");
+      sessionStorage.setItem(storageKey, sessionToken);
+      history.replaceState({}, document.title, window.location.pathname);
+      renderData(data);
     } catch (error) {
-      if (error.status === 401) {
-        accessToken = "";
-        loginPanel.hidden = false;
-        channelPanel.hidden = true;
-        showNotice("Your Google access token expired. Connect again to continue.", "error");
-      } else if (error.status === 403) {
-        const reason = error.apiCode === "accessNotConfigured"
-          ? "YouTube Data API v3 is not enabled in the Google Cloud project used by this OAuth client."
-          : "Google denied the YouTube channel request. Check that youtube.readonly access was granted and that the signed-in account owns a channel.";
-        showNotice(reason, "error");
-      } else {
-        showNotice(error.message || "Unable to load your YouTube channel.", "error");
-      }
+      sessionToken = "";
+      sessionStorage.removeItem(storageKey);
+      history.replaceState({}, document.title, window.location.pathname);
+      loginPanel.hidden = false;
+      channelPanel.hidden = true;
+      showNotice(error.message || "Unable to finish Google login.", "error");
     } finally {
       setBusy(false);
     }
   }
-
-  function connect() {
-    if (!clientId) {
-      showNotice("Google OAuth client ID is missing. Add the GOOGLE_OAUTH_CLIENT_ID GitHub repository secret or variable, then push to the frontend branch to redeploy.", "error");
-      return;
-    }
-
-    if (!window.google || !window.google.accounts || !window.google.accounts.oauth2) {
-      showNotice("Google sign-in is still loading. Refresh this page and try again.", "error");
-      return;
-    }
-
-    clearNotice();
+  async function loadChannel() {
+    if (!sessionToken) return;
     setBusy(true);
-
+    clearNotice();
     try {
-      tokenClient = window.google.accounts.oauth2.initTokenClient({
-        client_id: clientId,
-        scope: "openid email profile " + YOUTUBE_SCOPE,
-        callback: async (response) => {
-          if (response && response.error) {
-            setBusy(false);
-            showNotice("Google authorization was not completed: " + response.error, "error");
-            return;
-          }
-          if (!response || !response.access_token) {
-            setBusy(false);
-            showNotice("Google did not return an access token. Please try again.", "error");
-            return;
-          }
-          accessToken = response.access_token;
-          await loadChannels();
-        },
-        error_callback: (error) => {
-          setBusy(false);
-          const message = error && error.type === "popup_closed"
-            ? "The Google sign-in window was closed before permission was granted."
-            : "The Google sign-in popup could not be opened. Allow popups for this website and try again.";
-          showNotice(message, "error");
-        }
-      });
-
-      tokenClient.requestAccessToken({ prompt: "select_account consent" });
+      renderData(await requestJson("/api/youtube/channel", {method: "GET"}));
     } catch (error) {
+      if (error.status === 401) {
+        sessionToken = "";
+        sessionStorage.removeItem(storageKey);
+        loginPanel.hidden = false;
+        channelPanel.hidden = true;
+      }
+      showNotice(error.message || "Unable to load your YouTube channel.", "error");
+    } finally {
       setBusy(false);
-      showNotice(error.message || "Unable to start Google sign-in.", "error");
     }
   }
-
-  function disconnect() {
-    const oldToken = accessToken;
-    accessToken = "";
-    tokenClient = null;
+  function connect() {
+    if (busy) return;
+    if (!oauthBase) return showNotice("The Render OAuth backend URL is not configured.", "error");
+    clearNotice();
+    setBusy(true);
+    window.location.assign(oauthBase + "/oauth/youtube/login");
+  }
+  async function disconnect() {
+    try {
+      if (sessionToken) await requestJson("/oauth/youtube/logout", {method: "POST"});
+    } catch (_) {}
+    sessionToken = "";
+    sessionStorage.removeItem(storageKey);
     channelsGrid.replaceChildren();
     accountName.textContent = "Google account";
     accountEmail.textContent = "";
@@ -229,24 +193,31 @@
     accountAvatar.hidden = true;
     channelPanel.hidden = true;
     loginPanel.hidden = false;
+    showNotice("Disconnected from YouTube Agent.", "success");
+  }
+  async function refreshChannel() {
+    if (!sessionToken) return loadChannel();
+    setBusy(true);
     clearNotice();
-
-    if (oldToken && window.google && window.google.accounts && window.google.accounts.oauth2) {
-      window.google.accounts.oauth2.revoke(oldToken, () => {
-        showNotice("Disconnected. Google access for this session has been revoked.", "success");
-      });
-    } else {
-      showNotice("Disconnected from this page.", "success");
+    try {
+      renderData(await requestJson("/api/youtube/refresh", {method: "POST"}));
+    } catch (error) {
+      showNotice(error.message || "Unable to refresh channel details.", "error");
+    } finally {
+      setBusy(false);
     }
   }
-
   connectBtn.addEventListener("click", connect);
   disconnectBtn.addEventListener("click", disconnect);
-  refreshBtn.addEventListener("click", () => {
-    if (!accessToken) {
-      showNotice("Connect your Google account again to refresh channel details.", "error");
-      return;
-    }
-    loadChannels();
-  });
+  refreshBtn.addEventListener("click", refreshChannel);
+  const params = new URLSearchParams(window.location.search);
+  const oauthCode = params.get("oauth_code");
+  const oauthError = params.get("oauth_error");
+  if (oauthCode) exchangeCode(oauthCode);
+  else if (oauthError) {
+    history.replaceState({}, document.title, window.location.pathname);
+    showNotice(oauthError, "error");
+  } else if (sessionToken) loadChannel();
+  checkBackend(oauthBase, "oauth");
+  checkBackend(agentBase, "agent");
 })();
