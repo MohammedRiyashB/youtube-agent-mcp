@@ -343,61 +343,65 @@ async def health(_: Request):
 
 
 async def oauth_start(request: Request):
-    try:
-        require_env("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "APP_SECRET")
-        redirect_uri = get_redirect_uri()
-        if not redirect_uri:
-            raise RuntimeError("Set PUBLIC_BASE_URL or GOOGLE_REDIRECT_URI in Render.")
-        state = signed_state(int(time.time()), secrets.token_urlsafe(20))
-        scopes = [
-            "https://www.googleapis.com/auth/youtube.readonly",
-            "https://www.googleapis.com/auth/yt-analytics.readonly",
-            "https://www.googleapis.com/auth/youtube.force-ssl",
-            "https://www.googleapis.com/auth/youtube.upload",
-        ]
-        params = {
-            "client_id": env("GOOGLE_CLIENT_ID"), "redirect_uri": redirect_uri,
-            "response_type": "code", "scope": " ".join(scopes), "access_type": "offline",
-            "prompt": "consent", "include_granted_scopes": "true", "state": state,
-        }
-        response = RedirectResponse(GOOGLE_AUTH + "?" + urlencode(params), status_code=302)
-        response.set_cookie("yt_oauth_state", state, max_age=600, httponly=True, secure=True, samesite="lax")
-        return response
-    except Exception as exc:
-        return HTMLResponse(f"<h2>YouTube connection setup error</h2><pre>{html.escape(str(exc))}</pre>", status_code=500)
+    return HTMLResponse(
+        "<h2>Connect YouTube from ChatGPT</h2><p>Open YouTube Agent in ChatGPT settings and choose Connect account. The account will be linked securely to that ChatGPT connection.</p>",
+        status_code=410,
+    )
 
 
 async def oauth_callback(request: Request):
-    state = request.query_params.get("state", "")
-    cookie_state = request.cookies.get("yt_oauth_state", "")
-    if not cookie_state or not hmac.compare_digest(state, cookie_state) or not valid_state(state):
-        return HTMLResponse("<h2>OAuth state check failed</h2><p>Restart from /oauth/youtube/start.</p>", status_code=400)
+    google_state = request.query_params.get("state", "")
+    chat_state = oauth_store.consume_google_flow(google_state)
+    if not chat_state:
+        return HTMLResponse("<h2>Google sign-in expired or was already used.</h2><p>Restart Connect account in ChatGPT.</p>", status_code=400)
     if request.query_params.get("error"):
-        return HTMLResponse("<h2>Google authorization was not completed.</h2><p>You can close this page.</p>", status_code=400)
-    code = request.query_params.get("code", "")
+        return HTMLResponse("<h2>YouTube access was not granted.</h2><p>Return to ChatGPT and connect your Google account again.</p>", status_code=400)
     try:
-        require_env("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET")
+        require_env("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "TOKEN_ENCRYPTION_KEY")
+        code = request.query_params.get("code", "")
+        if not code:
+            raise RuntimeError("Google did not return an authorization code.")
         response = requests.post(GOOGLE_TOKEN, data={
-            "code": code, "client_id": env("GOOGLE_CLIENT_ID"), "client_secret": env("GOOGLE_CLIENT_SECRET"),
-            "redirect_uri": get_redirect_uri(), "grant_type": "authorization_code",
+            "code": code,
+            "client_id": env("GOOGLE_CLIENT_ID"),
+            "client_secret": env("GOOGLE_CLIENT_SECRET"),
+            "redirect_uri": get_redirect_uri(),
+            "grant_type": "authorization_code",
         }, timeout=30)
         response.raise_for_status()
         tokens = response.json()
-        refresh = tokens.get("refresh_token")
-        if not refresh:
-            raise RuntimeError("Google did not return a refresh token. Remove app access from your Google account, then reconnect and approve again.")
-        safe_token = html.escape(refresh)
-        body = f"""<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'><title>YouTube connected</title>
-        <main style='font:16px system-ui;max-width:760px;margin:40px auto;padding:20px'>
-        <h1>YouTube OAuth completed</h1><p>Copy the refresh token below into Render → your service → Environment as <b>YOUTUBE_REFRESH_TOKEN</b>. Treat it like a password. Do not paste it into ChatGPT or share it.</p>
-        <textarea readonly style='width:100%;height:120px;word-break:break-all'>{safe_token}</textarea>
-        <p>Then save the Render environment variable and redeploy. This page does not store the token.</p>
-        </main>"""
-        result = HTMLResponse(body)
-        result.delete_cookie("yt_oauth_state")
-        return result
+        access = tokens.get("access_token")
+        if not access:
+            raise RuntimeError("Google did not return an access token.")
+        profile_response = requests.get(
+            "https://openidconnect.googleapis.com/v1/userinfo",
+            headers={"Authorization": "Bearer " + access},
+            timeout=20,
+        )
+        profile_response.raise_for_status()
+        profile = profile_response.json()
+        google_sub = str(profile.get("sub") or "")
+        if not google_sub:
+            raise RuntimeError("Google did not return a stable account identifier.")
+        email = str(profile.get("email") or "")
+        subject = "google_" + hashlib.sha256(google_sub.encode()).hexdigest()
+        existing = oauth_store.get_google_user(subject)
+        refresh_token = tokens.get("refresh_token")
+        if not refresh_token and not (existing and existing.get("refresh_token_enc")):
+            raise RuntimeError(
+                "Google did not issue offline access. Remove this app from Google Account → Security → Third-party connections, then reconnect and approve again."
+            )
+        stored_refresh = encrypt_google_refresh_token(refresh_token) if refresh_token else None
+        granted_scopes = str(tokens.get("scope") or "").split()
+        oauth_store.save_google_user(
+            subject, google_sub, email, stored_refresh, granted_scopes
+        )
+        return await oauth_provider.finish_google_login(chat_state, subject)
     except Exception as exc:
-        return HTMLResponse(f"<h2>Token exchange failed</h2><pre>{html.escape(str(exc))}</pre>", status_code=500)
+        return HTMLResponse(
+            f"<h2>Google account connection failed</h2><pre>{html.escape(str(exc))}</pre><p>Return to ChatGPT and retry Connect account.</p>",
+            status_code=500,
+        )
 
 
 # ---------- YouTube API helpers ----------
@@ -854,10 +858,17 @@ def prepare_youtube_video_upload(video_url: str, title: str, description: str = 
 app = mcp.streamable_http_app()
 
 async def mcp_oauth_login(request: Request):
-    return await oauth_provider.get_login_page(request.query_params.get("state", ""))
+    try:
+        google_url = oauth_provider.google_authorize_url(request.query_params.get("state", ""))
+        return RedirectResponse(google_url, status_code=302)
+    except Exception as exc:
+        return HTMLResponse(
+            f"<h2>Google sign-in could not start</h2><pre>{html.escape(str(exc))}</pre>",
+            status_code=400,
+        )
 
 async def mcp_oauth_login_callback(request: Request):
-    return await oauth_provider.handle_login_callback(request)
+    return HTMLResponse("Google sign-in completes at the registered callback. Return to ChatGPT.", status_code=410)
 
 
 def render_approval_page(token: str, record: dict[str, Any], message: str = "") -> HTMLResponse:
