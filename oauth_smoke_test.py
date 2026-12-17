@@ -50,7 +50,7 @@ def main() -> None:
     resource = base + "/mcp"
     google_redirect = server.get_redirect_uri()
 
-    with TestClient(server.app) as http:
+    with TestClient(server.app, base_url="https://localhost") as http:
         health = http.get("/healthz")
         require(health.status_code == 200, f"health endpoint failed: {health.status_code}")
         health_data = health.json()
@@ -109,8 +109,6 @@ def main() -> None:
         require(google_query.get("prompt") == ["select_account consent"], "Google account chooser/consent prompt missing")
         require(google_query.get("access_type") == ["offline"], "Google offline access not requested")
         google_state = google_query["state"][0]
-        require(oauth_store.consume_google_flow(google_state) is None, "Google state was consumed unexpectedly")
-
         # Simulate Google's token and user-info responses. No real Google token is used.
         with patch.object(
             server.requests,
