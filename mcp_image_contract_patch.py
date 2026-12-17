@@ -37,6 +37,18 @@ def _best(urls):
     return None
 
 
+def _copy_model(value, updates):
+    try:
+        return value.model_copy(update=updates)
+    except Exception:
+        for key, item in updates.items():
+            try:
+                setattr(value, key, item)
+            except Exception:
+                pass
+        return value
+
+
 def _augment(value, collection=""):
     if isinstance(value, str):
         try:
@@ -47,8 +59,20 @@ def _augment(value, collection=""):
 
     if isinstance(value, list):
         return [_augment(item, collection) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_augment(item, collection) for item in value)
+
+    # MCP may return TextContent objects or a CallToolResult containing text
+    # and structuredContent instead of a plain JSON string/dict.
     if not isinstance(value, dict):
-        return value
+        updates = {}
+        if hasattr(value, "text") and isinstance(getattr(value, "text", None), str):
+            updates["text"] = _augment(value.text)
+        if hasattr(value, "structuredContent") and isinstance(getattr(value, "structuredContent", None), dict):
+            updates["structuredContent"] = _augment(value.structuredContent)
+        if hasattr(value, "content") and isinstance(getattr(value, "content", None), list):
+            updates["content"] = [_augment(item) for item in value.content]
+        return _copy_model(value, updates) if updates else value
 
     result = dict(value)
     if collection == "channels":
@@ -72,25 +96,13 @@ def _augment(value, collection=""):
             result["thumbnail_url"] = selected
 
     for key, child in tuple(result.items()):
-        if isinstance(child, (dict, list, str)):
+        if isinstance(child, (dict, list, tuple, str)) or hasattr(child, "text"):
             result[key] = _augment(child, key)
     return result
 
 
 def _enhance_result(result):
-    if isinstance(result, (dict, list, str)):
-        return _augment(result)
-    if hasattr(result, "text") and isinstance(getattr(result, "text", None), str):
-        updated = _augment(result.text)
-        if updated != result.text:
-            try:
-                return result.model_copy(update={"text": updated})
-            except Exception:
-                try:
-                    result.text = updated
-                except Exception:
-                    pass
-    return result
+    return _augment(result)
 
 
 def _wrap(fn):
