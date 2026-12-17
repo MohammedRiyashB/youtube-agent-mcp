@@ -30,7 +30,7 @@ GOOGLE_SCOPE = "openid email profile https://www.googleapis.com/auth/youtube.rea
 MCP_SCOPES = {"openid", "email", "profile", "youtube.readonly"}
 SESSION_MAX_AGE = 30 * 24 * 60 * 60
 ACCESS_MAX_AGE = 60 * 60
-SKILLS_ROOT = Path(os.getenv("YOUTUBE_SKILLS_DIR") or "/opt/youtube-agent-skill")
+SKILLS_ROOT = Path(os.getenv("YOUTUBE_SKILLS_DIR") or (Path(__file__).resolve().parent / "vendor" / "youtube-agent-skill"))
 CURRENT_MCP_SESSION = contextvars.ContextVar("current_mcp_session", default=None)
 
 
