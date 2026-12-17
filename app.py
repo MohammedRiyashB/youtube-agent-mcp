@@ -201,7 +201,7 @@ def decode_access_token(token):
         data = sign("mcp-access-token").loads(token, max_age=ACCESS_MAX_AGE)
     except (BadSignature, SignatureExpired):
         return None
-    if data.get("aud") != MCP_RESOURCE or "youtube.readonly" not in (data.get("scope") or "").split():
+    if data.get("iss") != ISSUER or data.get("aud") != MCP_RESOURCE or "youtube.readonly" not in (data.get("scope") or "").split():
         return None
     if not oauth_store.get_session_user(data.get("sid") or ""):
         return None
@@ -674,6 +674,7 @@ class MCPBearerAuth:
 
 # Read-only YouTube MCP tools.
 @mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
 def get_my_youtube_channel() -> dict:
     """Get the connected user's YouTube channel profile and subscriber/video statistics."""
     data = yt_api(current_session(), "channels", {"part": "snippet,statistics,contentDetails", "mine": "true", "maxResults": 50})
@@ -681,6 +682,7 @@ def get_my_youtube_channel() -> dict:
 
 
 @mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
 def list_my_youtube_videos(max_results: int = 10) -> dict:
     """List the signed-in user's latest uploaded videos and their public statistics."""
     sid = current_session()
@@ -704,6 +706,7 @@ def list_my_youtube_videos(max_results: int = 10) -> dict:
 
 
 @mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
 def search_youtube_videos(query: str, max_results: int = 10) -> dict:
     """Search public YouTube videos by query using YouTube Data API."""
     if not query.strip():
@@ -715,6 +718,7 @@ def search_youtube_videos(query: str, max_results: int = 10) -> dict:
 
 
 @mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
 def get_youtube_video_details(video_id: str) -> dict:
     """Get a video's title, description, duration, views, likes and channel information."""
     if not video_id.strip():
@@ -725,6 +729,7 @@ def get_youtube_video_details(video_id: str) -> dict:
 
 
 @mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
 def list_youtube_video_comments(video_id: str, max_results: int = 30) -> dict:
     """Read top-level comments for a YouTube video. This tool never posts comments."""
     if not video_id.strip():
@@ -785,6 +790,7 @@ def run_skill_helper(relative_path, input_text, suffix, options=None):
 
 
 @mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
 def score_youtube_hook(hook: str) -> str:
     """Run the upstream yt-script hookscore.py helper on a proposed hook."""
     script = SKILLS_ROOT / "skills/yt-script/hookscore.py"
@@ -795,6 +801,7 @@ def score_youtube_hook(hook: str) -> str:
 
 
 @mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
 def lint_youtube_title_thumbnail(title: str, thumbnail_text: str) -> str:
     """Run the upstream yt-package title and thumbnail linter."""
     script = SKILLS_ROOT / "skills/yt-package/title.py"
@@ -808,18 +815,21 @@ def lint_youtube_title_thumbnail(title: str, thumbnail_text: str) -> str:
 
 
 @mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
 def create_youtube_edit_decision_list(transcript_srt: str) -> str:
     """Use the upstream yt-edit helper to return timecoded cuts and filler cues."""
     return run_skill_helper("skills/yt-edit/deadair.py", transcript_srt, ".srt", ["--json"])
 
 
 @mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
 def generate_youtube_chapters(transcript_srt: str, target_count: int = 8) -> str:
     """Use the upstream yt-chapters helper to generate and validate chapters."""
     return run_skill_helper("skills/yt-chapters/chapters.py", transcript_srt, ".srt", ["--target", max(3, min(int(target_count), 30))])
 
 
 @mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
 def analyze_youtube_retention(retention_csv: str, duration_seconds: int = 0) -> str:
     """Use the upstream yt-retention helper to analyze a YouTube Studio CSV export."""
     options = ["--duration", int(duration_seconds)] if duration_seconds > 0 else []
@@ -827,6 +837,7 @@ def analyze_youtube_retention(retention_csv: str, duration_seconds: int = 0) -> 
 
 
 @mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
 def rank_viral_youtube_videos(collected_videos_json: str, minimum_channel_multiple: float = 2.0) -> str:
     """Use the upstream yt-viral helper to rank public-video outliers by channel median."""
     minimum = max(1.0, min(float(minimum_channel_multiple), 100.0))
@@ -834,6 +845,7 @@ def rank_viral_youtube_videos(collected_videos_json: str, minimum_channel_multip
 
 
 @mcp.tool(meta=SECURITY_META, structured_output=False)
+@oauth_required
 def get_youtube_voice_profile_template() -> str:
     """Return the upstream templates/voice.md starter template."""
     template = SKILLS_ROOT / "templates" / "voice.md"
