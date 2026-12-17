@@ -349,15 +349,74 @@ async def health(_: Request):
         "missing_helpers": missing_helpers,
         "oauth_storage_ready": oauth_storage_ready,
         "multi_user_oauth": True,
-        "google_oauth_configured": bool(env("GOOGLE_CLIENT_ID") and env("GOOGLE_CLIENT_SECRET") and env("GOOGLE_REDIRECT_URI")),
+        "google_oauth_configured": bool(env("GOOGLE_CLIENT_ID") and env("GOOGLE_CLIENT_SECRET") and get_redirect_uri()),
     })
 
 
+WEB_CONNECT_STATE = "__youtube_agent_website_connect__"
+DEFAULT_FRONTEND_URL = "https://mcpagent.web.app/"
+
+
+def _website_connect_page(title: str, message: str, email: str = "", success: bool = False) -> HTMLResponse:
+    frontend_url = env("FRONTEND_URL") or DEFAULT_FRONTEND_URL
+    safe_title = html.escape(title)
+    safe_message = html.escape(message)
+    safe_email = html.escape(email)
+    status_color = "#117a55" if success else "#a83232"
+    email_line = f"<p><strong>Google account:</strong> {safe_email}</p>" if email else ""
+    body = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{safe_title} · YouTube Agent</title></head>
+<body style="margin:0;background:#080b12;color:#f5f7fb;font:16px system-ui;min-height:100vh;display:grid;place-items:center">
+<main style="width:min(600px,calc(100% - 40px));padding:32px;border:1px solid #293447;border-radius:18px;background:#101622">
+<div style="font-size:12px;letter-spacing:2px;color:#ff7180;font-weight:800">YOUTUBE AGENT</div>
+<h1 style="margin:12px 0 8px">{safe_title}</h1>
+<p style="color:#aab5c6;line-height:1.7">{safe_message}</p>{email_line}
+<p style="padding:12px 14px;border-left:3px solid {status_color};background:#151e2d;color:#d7deea">
+{"Your Google refresh token was encrypted and stored for your account." if success else "No YouTube account was connected."}</p>
+<a href="{html.escape(frontend_url, quote=True)}" style="display:inline-block;margin-top:12px;padding:12px 18px;border-radius:9px;background:#ed4960;color:white;text-decoration:none;font-weight:700">Return to YouTube Agent</a>
+</main></body></html>"""
+    response = HTMLResponse(body, status_code=200 if success else 400)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
 async def oauth_start(request: Request):
-    return HTMLResponse(
-        "<h2>Connect YouTube from ChatGPT</h2><p>Open YouTube Agent in ChatGPT settings and choose Connect account. The account will be linked securely to that ChatGPT connection.</p>",
-        status_code=410,
-    )
+    """Start the website's direct Google/YouTube account connection flow."""
+    try:
+        require_env("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "TOKEN_ENCRYPTION_KEY")
+        redirect_uri = get_redirect_uri()
+        if not redirect_uri:
+            raise RuntimeError("Set GOOGLE_REDIRECT_URI to this service's /oauth/youtube/callback URL.")
+        state = secrets.token_urlsafe(32)
+        oauth_store.save_google_flow(state, WEB_CONNECT_STATE, time.time() + 600)
+        scopes = [
+            "openid",
+            "email",
+            "https://www.googleapis.com/auth/youtube.readonly",
+            "https://www.googleapis.com/auth/yt-analytics.readonly",
+            "https://www.googleapis.com/auth/youtube.force-ssl",
+            "https://www.googleapis.com/auth/youtube.upload",
+        ]
+        params = {
+            "client_id": env("GOOGLE_CLIENT_ID"),
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": " ".join(scopes),
+            "access_type": "offline",
+            "prompt": "select_account consent",
+            "include_granted_scopes": "true",
+            "state": state,
+        }
+        return RedirectResponse(GOOGLE_AUTH + "?" + urlencode(params), status_code=302)
+    except Exception as exc:
+        return _website_connect_page(
+            "YouTube connection is not ready",
+            str(exc),
+            success=False,
+        )
 
 
 async def oauth_callback(request: Request):
@@ -366,6 +425,12 @@ async def oauth_callback(request: Request):
     if not chat_state:
         return HTMLResponse("<h2>Google sign-in expired or was already used.</h2><p>Restart Connect account in ChatGPT.</p>", status_code=400)
     if request.query_params.get("error"):
+        if chat_state == WEB_CONNECT_STATE:
+            return _website_connect_page(
+                "YouTube access was not granted",
+                "Google did not grant YouTube access. You can return to the website and try again.",
+                success=False,
+            )
         return HTMLResponse("<h2>YouTube access was not granted.</h2><p>Return to ChatGPT and connect your Google account again.</p>", status_code=400)
     try:
         require_env("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "TOKEN_ENCRYPTION_KEY")
@@ -407,6 +472,13 @@ async def oauth_callback(request: Request):
         oauth_store.save_google_user(
             subject, google_sub, email, stored_refresh, granted_scopes
         )
+        if chat_state == WEB_CONNECT_STATE:
+            return _website_connect_page(
+                "YouTube connected successfully",
+                "Your Google account is connected to YouTube Agent. You can now use the same Google account when authorizing the MCP connection in a compatible assistant.",
+                email=email,
+                success=True,
+            )
         return await oauth_provider.finish_google_login(chat_state, subject)
     except Exception as exc:
         return HTMLResponse(
