@@ -287,7 +287,39 @@ mcp_http_app = mcp.streamable_http_app()
 
 @asynccontextmanager
 async def lifespan(_app):
+    # Fail closed at startup so Render cannot report a healthy service with broken OAuth config.
+    if not google_client_id() or not google_client_secret():
+        raise RuntimeError("Google OAuth client credentials are missing.")
+    expected_google_callback = ISSUER + "/oauth/youtube/callback"
+    if google_redirect_uri() != expected_google_callback:
+        raise RuntimeError("GOOGLE_REDIRECT_URI must point to this service's /oauth/youtube/callback endpoint.")
+    sign("startup-config-check")
+    oauth_store._fernet()
+    if MCP_RESOURCE != ISSUER + "/mcp":
+        raise RuntimeError("MCP_RESOURCE_URL must be this service's canonical /mcp URL.")
+    registered = mcp._tool_manager.list_tools()
+    if len(registered) != 24:
+        raise RuntimeError(f"Expected 24 MCP tools, registered {len(registered)}.")
+    if any(not (tool.meta or {}).get("securitySchemes") for tool in registered):
+        raise RuntimeError("One or more MCP tools are missing OAuth securitySchemes metadata.")
+    if not any(tool.name == "get_my_youtube_profile" and (tool.meta or {}).get("openai/profile") is True for tool in registered):
+        raise RuntimeError("The authenticated OpenAI profile tool is missing.")
+    if len(list((SKILLS_ROOT / "skills").glob("yt-*/SKILL.md"))) != 11:
+        raise RuntimeError("All 11 upstream YouTube skill definitions must be installed.")
+    required_helpers = (
+        "skills/yt-script/hookscore.py",
+        "skills/yt-package/title.py",
+        "skills/yt-edit/deadair.py",
+        "skills/yt-chapters/chapters.py",
+        "skills/yt-retention/retention.py",
+        "skills/yt-viral/swipe.py",
+        "templates/voice.md",
+    )
+    missing = [relative for relative in required_helpers if not (SKILLS_ROOT / relative).is_file()]
+    if missing:
+        raise RuntimeError("Missing upstream helper assets: " + ", ".join(missing))
     oauth_store.ensure_schema()
+    print("OAuth startup checks passed: Google OAuth config, encrypted token storage, database, DCR, MCP OAuth metadata, and 24 protected tools (11 upstream skills).")
     async with mcp.session_manager.run():
         yield
 
