@@ -42,7 +42,7 @@ def startup():
         app.state.db_ready = True
     except Exception as exc:
         app.state.db_ready = False
-        print("OAuth database initialization failed:", type(exc).__name__)
+        print("OAuth database initialization failed:", type(exc).__name__, str(exc)[:400])
 
 @app.get("/")
 def root():
