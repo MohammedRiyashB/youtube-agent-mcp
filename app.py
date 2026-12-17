@@ -990,6 +990,18 @@ def prepare_youtube_video_upload(video_url: str, title: str, description: str = 
 # ---------- ASGI app ----------
 app = mcp.streamable_http_app()
 
+
+async def root(_: Request):
+    base = public_base_url()
+    return JSONResponse({
+        "ok": True,
+        "service": "youtube-agent-mcp",
+        "mcp": base + "/mcp",
+        "health": base + "/healthz",
+        "connect_youtube": base + "/oauth/youtube/start",
+    })
+
+
 async def oauth_server_metadata(_: Request):
     base = public_base_url()
     return JSONResponse({
@@ -1074,7 +1086,8 @@ async def approve_action(request: Request):
     except Exception as exc:
         return HTMLResponse(f"<main style='font:16px system-ui;max-width:760px;margin:36px auto;padding:20px'><h1>Action failed</h1><pre>{html.escape(str(exc))}</pre><p>The approval was consumed to prevent duplicate writes. Prepare it again after correcting the issue.</p></main>", status_code=500)
 
-app.router.routes.insert(0, Route("/.well-known/oauth-authorization-server", oauth_server_metadata, methods=["GET"]))
+app.router.routes.insert(0, Route("/", root, methods=["GET", "HEAD"]))
+app.router.routes.insert(1, Route("/.well-known/oauth-authorization-server", oauth_server_metadata, methods=["GET"]))
 app.router.routes.insert(1, Route("/healthz", health, methods=["GET"]))
 app.router.routes.insert(1, Route("/oauth/login", mcp_oauth_login, methods=["GET"]))
 app.router.routes.insert(2, Route("/oauth/login/callback", mcp_oauth_login_callback, methods=["POST"]))
