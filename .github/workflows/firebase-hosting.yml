@@ -22,7 +22,7 @@ jobs:
 
       - name: Verify Firebase service-account connection
         env:
-          FIREBASE_SERVICE_ACCOUNT_JSON: \${{ secrets.FIREBASE_SERVICE_ACCOUNT_YOUTUBEMCPAGENT || secrets.FIREBASE_SERVICE_ACCOUNT }}
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_YOUTUBEMCPAGENT || secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: |
           if [ -z "$FIREBASE_SERVICE_ACCOUNT_JSON" ]; then
             echo "::error::Firebase service-account secret is not configured."
@@ -32,7 +32,7 @@ jobs:
       - name: Deploy existing live Firebase Hosting target
         uses: FirebaseExtended/action-hosting-deploy@v0
         with:
-          repoToken: \${{ secrets.GITHUB_TOKEN }}
-          firebaseServiceAccount: \${{ secrets.FIREBASE_SERVICE_ACCOUNT_YOUTUBEMCPAGENT || secrets.FIREBASE_SERVICE_ACCOUNT }}
+          repoToken: ${{ secrets.GITHUB_TOKEN }}
+          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_YOUTUBEMCPAGENT || secrets.FIREBASE_SERVICE_ACCOUNT }}
           projectId: youtubemcpagent
           channelId: live
