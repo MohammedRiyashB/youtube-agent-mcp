@@ -435,6 +435,7 @@ def auth_error_result(message: str = "Connect your Google/YouTube account to use
     )
     return CallToolResult(
         content=[TextContent(type="text", text=message)],
+        structuredContent={},
         _meta={"mcp/www_authenticate": [challenge]},
         isError=True,
     )
