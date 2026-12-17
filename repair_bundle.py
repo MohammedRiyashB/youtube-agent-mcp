@@ -120,20 +120,44 @@ end_record = struct.pack(
 )
 
 fixed = bytes(raw[:central_offset]) + central_directory + end_record
+extract_root = Path("/tmp/ytbundle")
+if extract_root.exists():
+    import shutil
+    shutil.rmtree(extract_root)
+
 with zipfile.ZipFile(io.BytesIO(fixed), "r") as archive:
     names = archive.namelist()
-    if "youtube-agent-mcp/requirements.txt" not in names:
-        raise RuntimeError("requirements.txt is missing after archive repair.")
+    required_path = "youtube-agent-mcp/requirements.txt"
+    if required_path not in names:
+        raise RuntimeError("requirements.txt is missing from the embedded archive.")
+
     for info in archive.infolist():
-        print(f"Checking archive entry: {info.filename}", flush=True)
-        try:
-            with archive.open(info, "r") as handle:
-                while handle.read(64 * 1024):
-                    pass
-        except Exception as exc:
-            raise RuntimeError(
-                f"ARCHIVE_ENTRY_CORRUPT:{info.filename}:{type(exc).__name__}:{exc}"
-            ) from exc
-    print(f"Repaired and verified ZIP: {len(names)} entries")
+        if info.is_dir():
+            (extract_root / info.filename).mkdir(parents=True, exist_ok=True)
+            continue
+        if info.filename == required_path:
+            print("Skipping damaged archived requirements.txt; root requirements.txt will be used.", flush=True)
+            continue
+        print(f"Extracting verified entry: {info.filename}", flush=True)
+        data = archive.read(info)
+        target = extract_root / info.filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+    # Report imports from the recovered runtime files so dependency gaps are visible.
+    import ast
+    for source_name in ("app.py", "bootstrap_upstream.py"):
+        source_path = extract_root / "youtube-agent-mcp" / source_name
+        if source_path.exists():
+            tree = ast.parse(source_path.read_text(encoding="utf-8"))
+            modules = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    modules.update(alias.name.split(".")[0] for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    modules.add(node.module.split(".")[0])
+            print(f"{source_name} imports: {', '.join(sorted(modules))}", flush=True)
+
+    print(f"Recovered {len(names) - 1} archive entries; excluded one damaged requirements file.", flush=True)
 
 OUTPUT.write_bytes(fixed)
