@@ -281,7 +281,7 @@ mcp = FastMCP(
         "yt-plan, yt-retention, yt-script, yt-seo, yt-shorts, and yt-viral. Use run_creator_skill "
         "to load the exact original guide when applying a mode. Use the local scoring/lint/analysis "
         "tools when applicable. Public research tools use the YouTube Data API key; channel and "
-        "analytics tools require a linked Google OAuth refresh token. Never invent metrics. "
+        "analytics tools require each caller's linked Google account. Never invent metrics. "
         "Never directly mutate the channel from an MCP tool. For comments, metadata edits, and uploads, "
         "call the prepare_* tool to create a one-time approval link. The human owner must open that "
         "link in a browser and click the final confirmation button; only the web approval route executes "
@@ -334,11 +334,22 @@ async def health(_: Request):
     installed = [name for name in REQUIRED_SKILLS if (SKILLS / name / "SKILL.md").is_file()]
     missing_helpers = [name for name in REQUIRED_HELPERS if not (ROOT / name).is_file()]
     complete = len(installed) == len(REQUIRED_SKILLS) and not missing_helpers
+    try:
+        oauth_storage_ready = oauth_store.healthcheck()
+    except Exception:
+        oauth_storage_ready = False
     return JSONResponse({
-        "ok": True, "service": "youtube-agent-mcp", "mcp": "/mcp",
+        "ok": True,
+        "service": "youtube-agent-mcp",
+        "mcp": "/mcp",
         "upstream_skills_installed": complete,
-        "installed_skill_count": len(installed), "required_skill_count": len(REQUIRED_SKILLS),
-        "installed_skills": installed, "missing_helpers": missing_helpers,
+        "installed_skill_count": len(installed),
+        "required_skill_count": len(REQUIRED_SKILLS),
+        "installed_skills": installed,
+        "missing_helpers": missing_helpers,
+        "oauth_storage_ready": oauth_storage_ready,
+        "multi_user_oauth": True,
+        "google_oauth_configured": bool(env("GOOGLE_CLIENT_ID") and env("GOOGLE_CLIENT_SECRET") and env("GOOGLE_REDIRECT_URI")),
     })
 
 
@@ -405,9 +416,6 @@ async def oauth_callback(request: Request):
 
 
 # ---------- YouTube API helpers ----------
-_token_cache: dict[str, Any] = {"access_token": None, "expires_at": 0}
-
-
 def current_subject() -> str | None:
     try:
         access = get_access_token()
@@ -419,7 +427,7 @@ def current_subject() -> str | None:
 
 
 def auth_error_result(message: str = "Connect your Google/YouTube account to use this tool.") -> CallToolResult:
-    metadata_url = public_base_url() + "/.well-known/oauth-protected-resource"
+    metadata_url = public_base_url() + "/.well-known/oauth-protected-resource/mcp"
     challenge = (
         f'Bearer resource_metadata="{metadata_url}", '
         'error="insufficient_scope", '
@@ -525,9 +533,8 @@ def analytics_call(params: dict, subject: str | None = None):
     return r.json()
 
 
-# Write actions are staged by MCP and executed only after an owner opens a one-time browser
-# approval page and submits its confirmation form. Tokens expire after 15 minutes and are
-# single-use. This state is intentionally in memory: a Render restart invalidates old links.
+# Write actions are staged in persistent storage, bound to the authenticated
+# Google subject, and executed only after the user confirms the one-time approval page.
 def prepare_approval(action: str, payload: dict[str, Any], preview: dict[str, Any]) -> dict[str, Any]:
     subject = current_subject()
     if not subject:
@@ -716,14 +723,14 @@ def get_my_youtube_profile() -> dict:
 @mcp.tool(meta={"securitySchemes": [{"type": "oauth2", "scopes": ["ytagent"]}]})
 @require_user_auth
 def get_my_youtube_channel() -> dict:
-    """Read the OAuth-connected YouTube channel. Requires YOUTUBE_REFRESH_TOKEN."""
+    """Read the YouTube channel linked to this ChatGPT connection."""
     return api_call("channels", {"part": "snippet,statistics,contentDetails", "mine": "true"})
 
 
 @mcp.tool(meta={"securitySchemes": [{"type": "oauth2", "scopes": ["ytagent"]}]})
 @require_user_auth
 def get_my_recent_youtube_videos(max_results: int = 20) -> dict:
-    """Read recent uploads from the authenticated channel. Requires YOUTUBE_REFRESH_TOKEN."""
+    """Read recent uploads from the YouTube channel linked to this ChatGPT connection."""
     c = api_call("channels", {"part": "contentDetails", "mine": "true"}).get("items", [])
     if not c: raise ValueError("No YouTube channel returned for this Google account.")
     playlist = c[0]["contentDetails"]["relatedPlaylists"]["uploads"]
